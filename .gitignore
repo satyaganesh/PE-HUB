@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+*.log
+dist/
+build/
+.next/
+coverage/
+uploads/
+prisma/*.db
+*.db
+.DS_Store
+Thumbs.db

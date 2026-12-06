@@ -1,0 +1,226 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  MEMBER
+  VIEWER
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String?
+  refreshTokenHash String?
+  previousRefreshTokenHash String?
+  refreshTokenConsumed Boolean @default(false)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  memberships  Membership[]
+}
+
+model Organization {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  memberships Membership[]
+  projects    Project[]
+}
+
+model Membership {
+  id             String       @id @default(cuid())
+  userId         String
+  organizationId String
+  role           Role         @default(MEMBER)
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime     @default(now())
+
+  @@unique([userId, organizationId])
+}
+
+model Project {
+  id             String        @id @default(cuid())
+  organizationId String
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  name           String
+  description    String?
+  ownerId        String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  applications   Application[]
+  services       Service[]
+  requirements   PerformanceRequirement[]
+  workloads      WorkloadProfile[]
+  scenarios      TestScenario[]
+  strategies     TestStrategy[]
+}
+
+model Application {
+  id            String        @id @default(cuid())
+  projectId     String
+  project       Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  name          String
+  description   String?
+  baseUrl       String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  environments  Environment[]
+}
+
+model Environment {
+  id            String      @id @default(cuid())
+  applicationId String
+  application   Application @relation(fields: [applicationId], references: [id], onDelete: Cascade)
+  name          String
+  baseUrl       String?
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+}
+
+model Service {
+  id          String       @id @default(cuid())
+  projectId   String
+  project     Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  name        String
+  type        String?
+  owner       String?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+  dependencies ServiceDependency[] @relation("FromService")
+  dependents   ServiceDependency[] @relation("ToService")
+}
+
+model ServiceDependency {
+  id            String  @id @default(cuid())
+  fromServiceId String
+  toServiceId   String
+  fromService   Service @relation("FromService", fields: [fromServiceId], references: [id], onDelete: Cascade)
+  toService     Service @relation("ToService", fields: [toServiceId], references: [id], onDelete: Cascade)
+  protocol      String?
+  createdAt     DateTime @default(now())
+
+  @@unique([fromServiceId, toServiceId])
+}
+
+model PerformanceRequirement {
+  id             String   @id @default(cuid())
+  projectId      String
+  project        Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  name           String
+  metric         String
+  targetValue    Float
+  unit           String
+  percentile     String?
+  transaction    String?
+  environment    String?
+  severity       String?  @default("major")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model WorkloadProfile {
+  id             String   @id @default(cuid())
+  projectId      String
+  project        Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  name           String
+  modelType      String   // closed | open
+  testType       String
+  // closed
+  virtualUsers   Int?
+  rampUpSec      Int?
+  steadyStateSec Int?
+  rampDownSec    Int?
+  thinkTimeMs    Int?
+  // open
+  arrivalRate    Float?
+  arrivalUnit    String?
+  preAllocatedVUs Int?
+  maxVUs         Int?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model TestScenario {
+  id          String   @id @default(cuid())
+  projectId   String
+  project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  name        String
+  description String?
+  version     Int      @default(1)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model TestStrategy {
+  id          String   @id @default(cuid())
+  projectId   String
+  project     Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  name        String
+  content     String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+model FileRecord {
+  id             String   @id @default(cuid())
+  organizationId String
+  projectId      String?
+  storageKey     String   @unique
+  filename       String
+  mimeType       String
+  size           Int
+  createdAt      DateTime @default(now())
+}
+
+model HarUpload {
+  id             String   @id @default(cuid())
+  organizationId String
+  projectId      String
+  applicationId  String?
+  fileRecordId   String?
+  status         String   @default("uploaded")
+  parsedJson     String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model HarTransaction {
+  id           String   @id @default(cuid())
+  harUploadId  String
+  name         String
+  method       String
+  url          String
+  statusCode   Int?
+  createdAt    DateTime @default(now())
+}
+
+model CorrelationCandidate {
+  id           String   @id @default(cuid())
+  harUploadId  String
+  name         String
+  sourceTx     String?
+  targetTx     String?
+  confidence   Float    @default(0.5)
+  status       String   @default("pending")
+  createdAt    DateTime @default(now())
+}
+
+model TestScript {
+  id          String   @id @default(cuid())
+  projectId   String
+  name        String
+  content     String
+  version     Int      @default(1)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
