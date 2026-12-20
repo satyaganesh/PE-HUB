@@ -6,10 +6,10 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 @UseGuards(JwtAuthGuard)
 export class HarController {
   constructor(private svc: HarService) {}
-  @Post('parse') parse(@Body() body: { orgId: string; projectId: string; har: any }) {
-    return this.svc.parseAndStore(body.orgId, body.projectId, body.har);
+  @Post('parse') parse(@Request() req: any, @Body() body: { orgId: string; projectId: string; har: any }) {
+    return this.svc.parseAndStore(req.user.sub, body.orgId, body.projectId, body.har);
   }
-  @Post('uploads') create(@Body() body: { orgId: string; projectId: string }) {
-    return this.svc.createUpload(body.orgId, body.projectId);
+  @Post('uploads') create(@Request() req: any, @Body() body: { orgId: string; projectId: string }) {
+    return this.svc.createUpload(req.user.sub, body.orgId, body.projectId);
   }
 }

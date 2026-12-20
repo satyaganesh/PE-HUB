@@ -14,6 +14,8 @@ Enterprise-grade Performance Testing and Engineering SaaS platform.
 - A3 Step 2.1 TenantAuthorizationService: PASSED (44 tests)
 - A3 Step 2.2 Projects tenant isolation: PASSED
 - A3 Step 2.3 Performance tenant isolation: PASSED (54 tests, 9 suites)
+- A3 Step 2.4 HAR Module Tenant Isolation: PASSED (14 e2e tests)
+- A3 Step 2.5 Scripts Module Tenant Isolation: PASSED (9 e2e tests)
 
 ## Setup
 - npm install

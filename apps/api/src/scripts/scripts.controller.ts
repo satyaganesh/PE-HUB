@@ -9,7 +9,7 @@ export class ScriptsController {
   @Post('generate') generate(@Body() body: { transactions: any[]; workload?: any }) {
     return { script: this.svc.generateK6(body.transactions, body.workload) };
   }
-  @Post('save') save(@Body() body: { projectId: string; name: string; content: string }) {
-    return this.svc.save(body.projectId, body.name, body.content);
+  @Post('save') save(@Request() req: any, @Body() body: { projectId: string; name: string; content: string }) {
+    return this.svc.save(req.user.sub, body.projectId, body.name, body.content);
   }
 }

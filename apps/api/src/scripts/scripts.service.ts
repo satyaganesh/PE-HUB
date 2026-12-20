@@ -1,9 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { TenantAuthorizationService } from '../tenant/tenant-authorization.service';
 
 @Injectable()
 export class ScriptsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(private prisma: PrismaService, private tenant: TenantAuthorizationService) {}
 
   generateK6(transactions: { method: string; url: string }[], workload: { modelType: string; virtualUsers?: number; arrivalRate?: number } = { modelType: 'closed' }) {
     const requests = transactions.map((t, i) => `  http.${t.method.toLowerCase()}('${t.url}');`).join('\n');
@@ -24,7 +25,8 @@ ${requests}
 `;
   }
 
-  async save(projectId: string, name: string, content: string) {
-    return this.prisma.testScript.create({ data: { projectId, name, content } });
+  async save(userId: string, projectId: string, name: string, content: string) {
+    const { project } = await this.tenant.authorizeProject(userId, projectId);
+    return this.prisma.testScript.create({ data: { projectId: project.id, name, content } });
   }
 }
