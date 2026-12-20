@@ -16,9 +16,24 @@ import { HarModule } from './har/har.module';
 
 import { ScriptsModule } from './scripts/scripts.module';
 
+import { ExecutionModule } from './execution/execution.module';
+
 import { TenantModule } from './tenant/tenant.module';
 
 @Module({
-  imports: [ConfigModule.forRoot({ isGlobal: true }), PrismaModule, HealthModule, AuthModule, OrganizationsModule, ProjectsModule, StorageModule, PerformanceModule, HarModule, ScriptsModule, TenantModule],
+  imports: [
+    ConfigModule.forRoot({ isGlobal: true }),
+    PrismaModule,
+    HealthModule,
+    AuthModule,
+    OrganizationsModule,
+    ProjectsModule,
+    StorageModule,
+    PerformanceModule,
+    HarModule,
+    ScriptsModule,
+    ExecutionModule,
+    TenantModule,
+  ],
 })
 export class AppModule {}

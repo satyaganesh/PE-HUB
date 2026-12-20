@@ -1,0 +1,211 @@
+import { Injectable, NotFoundException, ConflictException } from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
+import { TenantAuthorizationService } from '../tenant/tenant-authorization.service';
+import { createHash } from 'crypto';
+import { ExecutionCreateDto } from './execution.dto';
+
+const K6_VERSION = process.env.K6_VERSION ?? 'k6-0.0.0-not-installed';
+
+function sha256(input: string): string {
+  return createHash('sha256').update(input).digest('hex');
+}
+
+function sanitizeFailureMessage(message: string): string {
+  return message.replace(/[^\w\s.:-]/g, '').slice(0, 1000);
+}
+
+@Injectable()
+export class ExecutionService {
+  constructor(private prisma: PrismaService, private tenant: TenantAuthorizationService) {}
+
+  async createExecution(userId: string, dto: ExecutionCreateDto) {
+    const { project, organization } = await this.tenant.authorizeProject(userId, dto.projectId);
+    if (!organization) throw new NotFoundException('Organization not found');
+
+    const script = await this.prisma.testScript.findUnique({ where: { id: dto.scriptId } });
+    if (!script || script.projectId !== project.id) {
+      throw new NotFoundException('Script not found or does not belong to project');
+    }
+
+    let workloadProfile = null;
+    if (dto.workloadProfileId) {
+      workloadProfile = await this.prisma.workloadProfile.findUnique({ where: { id: dto.workloadProfileId } });
+      if (!workloadProfile || workloadProfile.projectId !== project.id) {
+        throw new NotFoundException('Workload profile not found or does not belong to project');
+      }
+    }
+
+    let scenario = null;
+    if (dto.scenarioId) {
+      scenario = await this.prisma.testScenario.findUnique({ where: { id: dto.scenarioId } });
+      if (!scenario || scenario.projectId !== project.id) {
+        throw new NotFoundException('Scenario not found or does not belong to project');
+      }
+    }
+
+    let environment = null;
+    if (dto.targetEnvironmentId) {
+      environment = await this.prisma.environment.findUnique({
+        where: { id: dto.targetEnvironmentId },
+        include: { application: true },
+      });
+      if (!environment || environment.application.projectId !== project.id) {
+        throw new NotFoundException('Target environment not found or does not belong to project');
+      }
+    }
+
+    const scriptContentHash = sha256(script.content);
+    const executorType = dto.executorType ?? 'k6';
+
+    const snapshot = {
+      organizationId: organization.id,
+      projectId: project.id,
+      script: {
+        id: script.id,
+        version: script.version,
+        contentHash: scriptContentHash,
+      },
+      workloadProfile: workloadProfile
+        ? {
+            id: workloadProfile.id,
+            modelType: workloadProfile.modelType,
+            testType: workloadProfile.testType,
+            virtualUsers: workloadProfile.virtualUsers,
+            rampUpSec: workloadProfile.rampUpSec,
+            steadyStateSec: workloadProfile.steadyStateSec,
+            rampDownSec: workloadProfile.rampDownSec,
+            thinkTimeMs: workloadProfile.thinkTimeMs,
+            arrivalRate: workloadProfile.arrivalRate,
+            arrivalUnit: workloadProfile.arrivalUnit,
+            preAllocatedVUs: workloadProfile.preAllocatedVUs,
+            maxVUs: workloadProfile.maxVUs,
+          }
+        : null,
+      scenario: scenario
+        ? {
+            id: scenario.id,
+            version: scenario.version,
+            name: scenario.name,
+            description: scenario.description,
+          }
+        : null,
+      executor: {
+        type: executorType,
+        version: K6_VERSION,
+      },
+      durationSeconds: dto.durationSeconds,
+      targetEnvironment: environment
+        ? {
+            id: environment.id,
+            name: environment.name,
+            baseUrl: environment.baseUrl,
+          }
+        : null,
+      approvedDestinations: dto.approvedDestinations ?? [],
+      thresholds: dto.thresholds ?? [],
+      secretReferences: [],
+      secretVersions: [],
+    };
+
+    const snapshotHash = sha256(JSON.stringify(snapshot));
+
+    const canonicalRequest = {
+      projectId: dto.projectId,
+      scriptId: dto.scriptId,
+      workloadProfileId: dto.workloadProfileId ?? null,
+      scenarioId: dto.scenarioId ?? null,
+      targetEnvironmentId: dto.targetEnvironmentId ?? null,
+      durationSeconds: dto.durationSeconds,
+      executorType,
+      thresholds: dto.thresholds ?? [],
+      approvedDestinations: dto.approvedDestinations ?? [],
+    };
+    const requestHash = sha256(JSON.stringify(canonicalRequest));
+
+    // Idempotency: check-first as optimization (DB constraint is authoritative)
+    if (dto.idempotencyKey) {
+      const existing = await this.prisma.execution.findFirst({
+        where: {
+          organizationId: organization.id,
+          projectId: project.id,
+          idempotencyKey: dto.idempotencyKey,
+        },
+      });
+      if (existing) {
+        if (existing.requestHash === requestHash) {
+          return { execution: existing, isDuplicate: true };
+        }
+        throw new ConflictException('idempotency_key_conflict');
+      }
+    }
+
+    try {
+      const execution = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.execution.create({
+          data: {
+            organizationId: organization.id,
+            projectId: project.id,
+            createdByUserId: userId,
+            scriptId: dto.scriptId,
+            scriptVersion: script.version,
+            scriptContentHash,
+            workloadProfileId: dto.workloadProfileId,
+            scenarioId: dto.scenarioId,
+            executorType,
+            executorVersion: K6_VERSION,
+            status: 'CREATED',
+            durationSeconds: dto.durationSeconds,
+            idempotencyKey: dto.idempotencyKey,
+            requestHash,
+            snapshot,
+            snapshotHash,
+            attemptNumber: 0,
+            version: 1,
+            submittedAt: new Date(),
+          },
+        });
+
+        await tx.executionEvent.create({
+          data: {
+            executionId: created.id,
+            eventType: 'status_change',
+            newStatus: 'CREATED',
+            actorType: 'USER',
+            actorId: userId,
+            details: 'Execution submitted',
+          },
+        });
+
+        return created;
+      });
+
+      return { execution, isDuplicate: false };
+    } catch (err) {
+      const e = err as { code?: string };
+      if (e.code === 'P2002' && dto.idempotencyKey) {
+        // Race condition: another request created it first
+        const existing = await this.prisma.execution.findFirst({
+          where: {
+            organizationId: organization.id,
+            projectId: project.id,
+            idempotencyKey: dto.idempotencyKey,
+          },
+        });
+        if (existing && existing.requestHash === requestHash) {
+          return { execution: existing, isDuplicate: true };
+        }
+        throw new ConflictException('idempotency_key_conflict');
+      }
+      throw err;
+    }
+  }
+
+  async getExecution(userId: string, executionId: string) {
+    const execution = await this.prisma.execution.findUnique({ where: { id: executionId } });
+    if (!execution) throw new NotFoundException('Execution not found');
+
+    await this.tenant.authorizeProject(userId, execution.projectId);
+
+    return execution;
+  }
+}

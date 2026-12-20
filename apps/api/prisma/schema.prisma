@@ -24,6 +24,7 @@ model User {
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
   memberships  Membership[]
+  executions   Execution[]
 }
 
 model Organization {
@@ -63,6 +64,7 @@ model Project {
   workloads      WorkloadProfile[]
   scenarios      TestScenario[]
   strategies     TestStrategy[]
+  executions     Execution[]
 }
 
 model Application {
@@ -148,6 +150,7 @@ model WorkloadProfile {
   maxVUs         Int?
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
+  executions     Execution[]
 }
 
 model TestScenario {
@@ -159,6 +162,7 @@ model TestScenario {
   version     Int      @default(1)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+  executions  Execution[]
 }
 
 model TestStrategy {
@@ -223,4 +227,88 @@ model TestScript {
   version     Int      @default(1)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+  executions  Execution[]
+}
+
+enum ExecutionStatus {
+  CREATED
+  VALIDATING
+  QUEUED
+  STARTING
+  RUNNING
+  STOPPING
+  COMPLETED
+  FAILED
+  CANCELLED
+  TIMED_OUT
+}
+
+model Execution {
+  id              String          @id @default(cuid())
+  organizationId  String
+  projectId       String
+  project         Project         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  createdByUserId String
+  createdBy       User            @relation(fields: [createdByUserId], references: [id], onDelete: Cascade)
+  scriptId        String
+  script          TestScript      @relation(fields: [scriptId], references: [id], onDelete: Cascade)
+  scriptVersion   Int
+  scriptContentHash String
+  workloadProfileId String?
+  workloadProfile   WorkloadProfile?  @relation(fields: [workloadProfileId], references: [id], onDelete: SetNull)
+  scenarioId        String?
+  scenario          TestScenario?   @relation(fields: [scenarioId], references: [id], onDelete: SetNull)
+  executorType      String          @default("k6")
+  executorVersion   String
+  status            ExecutionStatus @default(CREATED)
+  durationSeconds   Int
+  idempotencyKey    String?
+  requestHash       String
+  snapshot          Json
+  snapshotHash      String
+  attemptNumber     Int             @default(0)
+  version           Int             @default(1)
+  failureCode       String?
+  failureMessage    String?
+  submittedAt       DateTime        @default(now())
+  startedAt         DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  events            ExecutionEvent[]
+  artifacts         ExecutionArtifact[]
+
+  @@unique([organizationId, projectId, idempotencyKey])
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([status])
+}
+
+model ExecutionEvent {
+  id          String           @id @default(cuid())
+  executionId String
+  execution   Execution        @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  eventType   String
+  previousStatus ExecutionStatus?
+  newStatus   ExecutionStatus
+  details     String?
+  actorType   String
+  actorId     String?
+  createdAt   DateTime         @default(now())
+
+  @@index([executionId])
+}
+
+model ExecutionArtifact {
+  id             String   @id @default(cuid())
+  executionId    String
+  execution      Execution  @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  artifactType   String
+  storageReference String
+  contentType    String
+  size           Int
+  checksum       String
+  createdAt      DateTime   @default(now())
+
+  @@index([executionId])
 }
