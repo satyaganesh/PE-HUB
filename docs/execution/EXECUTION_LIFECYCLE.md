@@ -47,9 +47,10 @@ Once an execution reaches a terminal state (COMPLETED, FAILED, CANCELLED, TIMED_
 ## Retry Transitions
 
 - Retries apply only to infrastructure failures (worker crash, container start failure, transient secrets-manager error), not to script failures (non-zero k6 exit).
-- A retry transitions FAILED (infrastructure) → QUEUED, incrementing `attempt_number` and creating a new execution event.
-- Max retry count is configurable per execution (default: 0; recommended max: 2).
-- When `retryCount >= maxRetries`, the failure is terminal: FAILED with reason `max_retries_exhausted`. No further retries.
+- A safe retry is an explicit worker release from the pre-execution `STARTING` state with a still-valid lease: `releaseExecution(workerId, executionId, retry=true)` transitions `STARTING → QUEUED`, increments `attempt_number`, and creates a new execution event.
+- `RUNNING → FAILED → QUEUED` via `releaseExecution(retry=true)` is forbidden: a RUNNING execution with an unknown outcome must never be automatically relaunch. Recovery of a stale RUNNING lease transitions it to FAILED `worker_crash` and does not requeue it.
+- Stale-lease recovery (`recoverStaleLeases`) never auto-requeues. Expired `STARTING` or `RUNNING` leases transition to FAILED `worker_crash` and increment `attempt_number`; requeueing a recovered execution requires explicit operator/scheduler intervention (no auto-requeue in this milestone).
+- Max retry count is configurable per execution (default: 0; recommended max: 2). When `attemptNumber >= maxRetries`, a further safe release terminates the execution as FAILED `max_retries_exhausted` instead of requeueing.
 - Each retry uses exponential backoff (base delay configurable, e.g., 2s, 4s, 8s) before re-queuing.
 
 ## Cancellation Racing

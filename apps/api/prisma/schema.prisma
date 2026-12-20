@@ -270,6 +270,11 @@ model Execution {
   version           Int             @default(1)
   failureCode       String?
   failureMessage    String?
+  workerId          String?
+  claimedAt         DateTime?
+  leaseExpiresAt    DateTime?
+  lastHeartbeatAt   DateTime?
+  maxRetries        Int             @default(0)
   submittedAt       DateTime        @default(now())
   startedAt         DateTime?
   completedAt       DateTime?
@@ -282,6 +287,8 @@ model Execution {
   @@index([organizationId])
   @@index([projectId])
   @@index([status])
+  @@index([workerId])
+  @@index([leaseExpiresAt])
 }
 
 model ExecutionEvent {

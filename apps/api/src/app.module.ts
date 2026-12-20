@@ -17,6 +17,7 @@ import { HarModule } from './har/har.module';
 import { ScriptsModule } from './scripts/scripts.module';
 
 import { ExecutionModule } from './execution/execution.module';
+import { QueueModule } from './execution/queue.module';
 
 import { TenantModule } from './tenant/tenant.module';
 
@@ -33,6 +34,7 @@ import { TenantModule } from './tenant/tenant.module';
     HarModule,
     ScriptsModule,
     ExecutionModule,
+    QueueModule,
     TenantModule,
   ],
 })

@@ -13,122 +13,90 @@ Tests that claim to prove container isolation, worker crash recovery, or private
 
 None. Day 24 produces documentation only. The existing 77-test A3 baseline must remain intact and is re-run as a quality gate.
 
-## Tests Planned for Day 25+
+## Tests Implemented in Day 26
 
-### Cross-tenant Execution Access
+Day 26 implements the PostgreSQL execution queue foundation with 36 integration tests in `test/execution-queue.e2e-spec.ts` across 18 describe blocks:
 
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Tenant A submits execution referencing Tenant B's TestScript | 403 Forbidden | Day 25+ |
-| Tenant A reads Tenant B's execution | 403 Forbidden | Day 25+ |
-| Tenant A cancels Tenant B's execution | 403 Forbidden | Day 25+ |
+| Test | Expected Result |
+|------|----------------|
+| Two workers competing for one execution | Only one worker claims; `FOR UPDATE SKIP LOCKED` prevents double-claim |
+| Multiple eligible executions claimed without duplicate claims | Each execution claimed by at most one worker |
+| Lease renewal by the legitimate worker | Heartbeat extends `leaseExpiresAt`; `lastHeartbeatAt` updated; works for STARTING and RUNNING; optional `expectedVersion` optimistic guard |
+| Rejection of heartbeat from a different worker | ForbiddenException; only lease owner can renew; also rejects expired lease, terminal/recovered state, and stale expected version |
+| Rejection of updates after lease ownership changes | ForbiddenException; stale worker cannot mutate execution |
+| Lease expiration detection | `recoverStaleLeases()` finds expired leases; transitions to FAILED `worker_crash` |
+| Recovery of work that was never started | STARTING with expired lease → FAILED `worker_crash`; retry-eligible |
+| RUNNING execution with expired lease does not trigger blind retry | RUNNING with expired lease → FAILED `worker_crash`, NOT back to QUEUED |
+| Bounded retry behavior and backoff | `attemptNumber` increments on retry; `max_retries_exhausted` when limit reached |
+| Invalid state transitions | CREATED→RUNNING, COMPLETED→QUEUED, FAILED→VALIDATING all rejected with 409 |
+| Terminal state immutability | COMPLETED cannot transition; FAILED (maxRetries=0) cannot transition except retry |
+| Graceful shutdown stops new claims | `claimExecution()` returns null after `shutdown()` |
+| Concurrent state updates | Exactly one transition succeeds; version conflict rejects loser |
+| Tenant isolation remains intact | Cross-tenant execution creation rejected; tenant ownership enforced |
 
-### Unauthorized Execution Submission
+### Fix 1 — Expired worker cannot requeue (atomic lease/ownership guards)
 
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Unauthenticated POST /executions | 401 Unauthorized | Day 25+ |
-| Execution with nonexistent projectId | 404 Not Found | Day 25+ |
-| Execution with client-supplied orgId that does not own project | 403 Forbidden | Day 25+ |
+| Test | Expected Result |
+|------|----------------|
+| Expired STARTING worker cannot requeue | ForbiddenException; no state/worker change |
+| Expired RUNNING worker cannot requeue | ForbiddenException; RUNNING not requeued |
+| RUNNING execution cannot be requeued even if worker ID still matches | ForbiddenException; RUNNING not requeued |
+| Active STARTING worker can perform an allowed safe release | QUEUED, attempt incremented, worker cleared |
+| A previous worker cannot requeue after reassignment | ForbiddenException; new owner retained |
+| Non-retry release requires valid lease and matching worker | ForbiddenException when lease expired |
+| Concurrent heartbeat vs retry release | Exactly one wins; consistent final state; attempt never double-increments |
+| Concurrent recovery vs retry release | Recovery wins; retry gets zero affected rows |
+| Zero affected rows produces no event on rejected retry | Event count unchanged |
+| RUNNING execution remains non-retryable even with valid lease and matching worker | ForbiddenException; attemptNumber unchanged |
 
-### Invalid Execution State Transitions
+### Fix 2 — Transactional execution events and recovery error classification
 
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Transition COMPLETED → QUEUED | 409 Conflict | Day 25+ |
-| Transition CREATED → RUNNING | 409 Conflict | Day 25+ |
-| Cancel already-terminal execution | 409 Conflict or 200 (idempotent) | Day 25+ |
+| Test | Expected Result |
+|------|----------------|
+| transitionState rolls back execution update when event insert fails | Execution CREATED/version 1/1 event unchanged after rollback |
+| recoverStaleLeases rolls back execution update when event insert fails | Execution STARTING/version/event count unchanged after rollback |
+| P2025 is counted as skipped (benign concurrency conflict) | skipped=1, recovered=0, failed=0 |
+| P2024 is counted as failed (infrastructure error) | failed=1, skipped=0, recovered=0 |
+| P2034 is counted as failed (transaction conflict) | failed=1, skipped=0, recovered=0 |
+| Unexpected error is counted as failed and propagated | Promise rejects; failed path observable |
 
-### Duplicate Submission and Idempotency
+### Fix 3 — Per-record concurrent stale recovery
 
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Same idempotency_key submitted twice | Returns existing execution; X-Duplicate header | Day 25+ |
-| Same idempotency_key across tenants | Treated as distinct (no cross-tenant collision) | Day 25+ |
+| Test | Expected Result |
+|------|----------------|
+| Concurrent recovery calls recover all unrelated stale executions | All stale executions recovered exactly once across parallel calls |
+| Concurrent recovery does not overwrite a renewed lease | Renewed lease preserved; recovered=0; worker/lease intact |
 
-### Worker Timeout and Crash Recovery
+### Fix 4 — Heartbeat lifecycle audit (supports STARTING and RUNNING)
 
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Execution exceeds max duration | TIMED_OUT; worker killed | Day 25+ |
-| Worker heartbeat missed (stale) | Execution → FAILED with `worker_crash`; retry eligible | Day 25+ |
-| Worker container fails to start | Execution → FAILED; retry eligible | Day 25+ |
+| Test | Expected Result |
+|------|----------------|
+| Heartbeat succeeds in STARTING | Lease extended, version +1, lastHeartbeatAt set, no event |
+| Heartbeat succeeds in RUNNING | Lease extended, version +1, status/worker intact |
+| Heartbeat fails after lease expiry | ForbiddenException; version unchanged |
+| Heartbeat fails for the wrong worker | ForbiddenException; worker/version unchanged |
+| Heartbeat cannot revive a recovered execution | Still FAILED/worker_crash/worker null; heartbeat rejected |
+| Concurrent heartbeat and recovery (expired lease) | Consistent single FAILED recovery; heartbeat rejected; one version bump |
+| Concurrent heartbeat and recovery (live lease) | Heartbeat wins; recovery recovers=0; lease not overwritten |
+| Heartbeat cannot modify terminal executions | COMPLETED/FAILED heartbeat rejected; version unchanged |
+| markRunning does not invalidate a subsequent heartbeat | RUNNING heartbeat succeeds; version +1; no event |
+| completeExecution makes further heartbeats impossible | COMPLETED heartbeat rejected; version unchanged |
+| Heartbeat rejects a stale expected version | Stale expectedVersion rejected; current accepted |
 
-### Lifecycle Concurrency
+Implementation note: `heartbeat` uses a single atomic conditional `UPDATE` with predicates `id`, `workerId`, `status IN ('STARTING','RUNNING')`, `leaseExpiresAt > clock_timestamp()`, and an optional expected-version guard (`$1::int IS NULL OR version = $1::int`); it increments `version` and sets `lastHeartbeatAt`/`leaseExpiresAt` atomically via `clock_timestamp()`. It writes no execution event (lease renewal only).
 
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Concurrent cancel and complete on RUNNING | Exactly one terminal state wins; loser gets 409 | Day 25+ |
-| Cancel racing with worker crash | STOPPING takes precedence → CANCELLED | Day 25+ |
-| Invalid transition (e.g., COMPLETED → QUEUED) | 409 `transition_not_allowed` | Day 25+ |
-| Optimistic version conflict on concurrent transition | Loser gets 409 `version_conflict` | Day 25+ |
-| Cancel already-terminal execution | 200 idempotent; no state change | Day 25+ |
-| Timeout exceeded | RUNNING → TIMED_OUT; terminal | Day 25+ |
-
-### Resource-Limit Enforcement
-
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| CPU limit enforced | Container cannot exceed allocated CPU | Day 25+ |
-| Memory limit enforced | OOM kill if exceeded | Day 25+ |
-| Execution duration cap | Hard kill at max duration | Day 25+ |
-| Per-tenant concurrency quota exceeded | 429 Too Many Requests | Day 25+ |
-
-### Target Allowlist Enforcement
-
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Script targets non-allowlisted URL | Validation fails; execution not queued | Day 25+ |
-| Script targets private IP (RFC 1918) | Network blocked at runtime | Day 25+ |
-| Script targets 169.254.169.254 (metadata) | Network blocked at runtime | Day 25+ |
-
-### Secret Redaction
-
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| HAR with API key in headers | Key redacted in stored parsedJson/logs | Day 25+ |
-| Script containing token | Token redacted in execution output | Day 25+ |
-| Execution snapshot | No plaintext secret values | Day 25+ |
-
-### Immutable Execution Snapshot
+## Tests Planned for Day 27+
 
 | Test | Expected Result | Milestone |
 |------|----------------|-----------|
-| Edit TestScript after submission | Execution still references original scriptContentHash | Day 25+ |
-| Edit WorkloadProfile after submission | Execution still references original parameters | Day 25+ |
-| Re-run execution | Same inputs produce same snapshot | Day 25+ |
-
-### Secret Rotation and Deletion
-
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Secret rotated after submission | Execution references captured version; FAILED with `secret_version_unavailable` if version not servable | Day 25+ |
-| Secret deleted after submission | Execution FAILED with `secret_version_unavailable`; snapshot unchanged | Day 25+ |
-| Execution snapshot contains no plaintext secret values | Secret fields contain only reference IDs + versions/digests | Day 25+ |
-
-### Idempotency and Concurrent Submission
-
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Same idempotency_key submitted twice (same payload) | Returns existing execution; X-Duplicate header | Day 25+ |
-| Same idempotency_key across tenants | Treated as distinct (no cross-tenant collision) | Day 25+ |
-| Same idempotency_key with different payload | 409 Conflict `idempotency_key_conflict` | Day 25+ |
-| Concurrent submissions with same key | Exactly one execution created; losers get X-Duplicate | Day 25+ |
-| Failed submission retried with same key | Treated as fresh submission within retention window | Day 25+ |
-| Idempotency key expired | Key may be reused for a new execution | Day 25+ |
-
-### Queue Reliability
-
-| Test | Expected Result | Milestone |
-|------|----------------|-----------|
-| Job claimed via FOR UPDATE SKIP LOCKED | No double-claim by concurrent workers | Day 25+ |
-| Worker heartbeat missed (stale) | Execution → FAILED with `worker_crash`; retry eligible | Day 25+ |
-| Worker crash between claim and start | STARTING → FAILED `worker_crash`; retry eligible | Day 25+ |
-| Worker crash after finish before persist | Treated as failed; retry eligible | Day 25+ |
-| Max retries exhausted | Terminal FAILED `max_retries_exhausted` | Day 25+ |
-| Exponential backoff applied | Retry delays increase (2s, 4s, 8s...) | Day 25+ |
-| Graceful worker shutdown | Current execution finishes or STOPPING; no mid-k6 kill | Day 25+ |
-| Outbox not needed (single DB) | Atomic submission transaction | Day 25+ |
+| Tenant A submits execution referencing Tenant B's TestScript | 403 Forbidden | Day 25+ (already tested via Execution API) |
+| Tenant A reads Tenant B's execution | 403 Forbidden | Day 25+ (already tested via Execution API) |
+| Unauthenticated POST /executions | 401 Unauthorized | Day 25+ (already tested via Execution API) |
+| k6 worker execution engine | k6 process launched and managed | Day 27 |
+| Scheduler | Periodic queue scanning and job dispatch | Day 27 |
+| Execution timeout enforcement | RUNNING → TIMED_OUT at max duration | Day 27+ |
+| Cancellation endpoint | POST /executions/:id/cancel | Day 27+ |
+| Artifact upload/download | GET /executions/:id/artifacts | Day 27+ |
 
 
 ## Test Classification

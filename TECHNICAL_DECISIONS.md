@@ -14,3 +14,15 @@
   - Immutable snapshot: SHA-256 of script content + canonical request hash; snapshot stored as JSONB; snapshotHash stored for integrity verification.
   - Tenant isolation: authorizeProject(userId, projectId) on create and get; userId from JWT req.user.sub; client-supplied orgId/projectId never trusted as ownership proof.
   - Out of scope for Day 25: k6 worker, scheduler, queue, Redis/BullMQ, cancellation/retry endpoints, artifact upload/download.
+
+- Day 26 implementation: PostgreSQL execution queue foundation.
+  - Queue fields on Execution: workerId (String?), claimedAt (DateTime?), leaseExpiresAt (DateTime?), lastHeartbeatAt (DateTime?), maxRetries (Int @default(0)); indexes on workerId and leaseExpiresAt.
+  - Queue claiming: Atomic UPDATE ... FROM (SELECT ... WHERE status='QUEUED' ORDER BY createdAt ASC FOR UPDATE SKIP LOCKED LIMIT 1) ensures exactly one worker claims each execution. Claim transitions QUEUED→STARTING, sets workerId, claimedAt, leaseExpiresAt (now + leaseDurationMs), lastHeartbeatAt.
+  - Worker leases: leaseExpiresAt defines lease validity. Heartbeat updates lastHeartbeatAt and extends leaseExpiresAt. Only the worker whose workerId matches can renew; expired leases (leaseExpiresAt < now()) are rejected with ForbiddenException.
+  - State transitions: Validated centrally in transitionState. Terminal states (COMPLETED, FAILED, CANCELLED, TIMED_OUT) immutable. Optimistic version locking on all transitions (where: { id, version: currentVersion }). P2025 → ConflictException on version/status mismatch.
+- Recovery: recoverStaleLeases() finds STARTING/RUNNING executions with expired leases and transitions them to FAILED with worker_crash, incrementing attemptNumber, per-execution in its own transaction. It NEVER auto-requeues. This satisfies the mandatory rule that RUNNING with an expired lease must NOT be returned to QUEUED and relaunched (outcome may be unknown / external traffic already emitted). Per the spec, a never-started execution "may be eligible for controlled retry"; the explicit controlled-retry path is releaseExecution(workerId, executionId, retry=true) from STARTING with a still-valid lease, which remains available when the worker has not lost its lease. A recovered (FAILED) execution is not auto-requeued and requires explicit operator/scheduler intervention — a deliberate conservative choice consistent with the accepted test expectations and the no-blind-relaunch rule.
+- Retries: releaseExecution(workerId, executionId, retry=true) transitions STARTING→QUEUED (pre-execution only) when attemptNumber < maxRetries and the lease is still valid; it rejects RUNNING (unknown outcome) and any execution whose lease is expired or whose workerId/ownership no longer matches. If attemptNumber >= maxRetries → FAILED with max_retries_exhausted. Bounded retries prevent infinite loops.
+  - Graceful shutdown: shutdown() sets flag preventing new claims. isShuttingDown() returns current state.
+  - No worker-management HTTP endpoints; all operations via internal QueueService interface.
+  - No Redis/BullMQ; PostgreSQL is the queue backend.
+  - No k6 execution or target traffic generated.
