@@ -20,6 +20,14 @@ Enterprise-grade Performance Testing and Engineering SaaS platform.
 ## Outstanding
 - 41 npm audit vulnerabilities (non-blocking for dev) — outstanding dependency-security review item. Do not silently dismiss or make unrelated dependency upgrades during this checkpoint.
 
+## Day 24 (In Progress — Design Only)
+- Execution Architecture and Security Foundation: design docs created under docs/execution/. No execution engine, worker, queue, scheduler, or execution endpoints implemented. No new Prisma models or migrations.
+  - docs/execution/THREAT_MODEL.md — 10 threat scenarios with severity, mitigations, detection, residual risk
+  - docs/execution/WORKER_SECURITY_BOUNDARY.md — worker isolation requirements
+  - docs/execution/EXECUTION_LIFECYCLE.md — 10-state execution lifecycle
+  - docs/execution/EXECUTION_ARCHITECTURE.md — immutable execution snapshot, queue architecture, data model
+  - docs/execution/EXECUTION_TEST_STRATEGY.md — test strategy (Day 24 vs later milestones)
+
 ## Setup
 - npm install
 - Start Postgres: docker run -d --name pehub-postgres -e POSTGRES_PASSWORD=pehub -e POSTGRES_DB=pehub -p 5432:5432 postgres:16
