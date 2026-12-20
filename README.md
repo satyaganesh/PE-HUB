@@ -17,6 +17,9 @@ Enterprise-grade Performance Testing and Engineering SaaS platform.
 - A3 Step 2.4 HAR Module Tenant Isolation: PASSED (14 e2e tests)
 - A3 Step 2.5 Scripts Module Tenant Isolation: PASSED (9 e2e tests)
 
+## Outstanding
+- 41 npm audit vulnerabilities (non-blocking for dev) — outstanding dependency-security review item. Do not silently dismiss or make unrelated dependency upgrades during this checkpoint.
+
 ## Setup
 - npm install
 - Start Postgres: docker run -d --name pehub-postgres -e POSTGRES_PASSWORD=pehub -e POSTGRES_DB=pehub -p 5432:5432 postgres:16
