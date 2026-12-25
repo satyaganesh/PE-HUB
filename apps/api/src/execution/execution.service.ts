@@ -3,6 +3,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { TenantAuthorizationService } from '../tenant/tenant-authorization.service';
 import { createHash } from 'crypto';
 import { ExecutionCreateDto } from './execution.dto';
+import { computeSnapshotHash } from './snapshot-hash';
 
 const K6_VERSION = process.env.K6_VERSION ?? 'k6-0.0.0-not-installed';
 
@@ -107,7 +108,7 @@ export class ExecutionService {
       secretVersions: [],
     };
 
-    const snapshotHash = sha256(JSON.stringify(snapshot));
+    const snapshotHash = computeSnapshotHash(snapshot);
 
     const canonicalRequest = {
       projectId: dto.projectId,

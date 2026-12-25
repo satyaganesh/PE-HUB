@@ -2,7 +2,7 @@
 
 ## Overview
 
-Day 24 establishes the **design foundation** for performance-test execution. Day 26 implements the PostgreSQL-backed queue foundation. No k6 worker execution engine or scheduler is implemented in Day 26. This document defines the immutable execution configuration model, the queue/scheduler architecture, and the minimum API/data-model requirements.
+Day 24 establishes the **design foundation** for performance-test execution. Day 26 implements the PostgreSQL-backed queue foundation. Day 27 adds a dedicated worker process that polls/claims/heartbeats/preparation-checks/holds `STARTING` executions with graceful shutdown. No k6 worker execution engine, scheduler, public worker API, or target traffic is implemented in Day 27. This document defines the immutable execution configuration model, the queue/scheduler architecture, and the minimum API/data-model requirements.
 
 All execution resources inherit the A3 tenant-isolation pattern: every execution resource has an `organizationId` → `Project` → `Organization` ownership path resolved from the database, never client-supplied.
 
@@ -232,6 +232,10 @@ Append-only log of every state transition.
 | Internal | `queueService.completeExecution()` | Transition to terminal state | Day 26 |
 | Internal | `queueService.releaseExecution()` | Release lease, optional retry | Day 26 |
 | Internal | `queueService.recoverStaleLeases()` | Detect and recover stale leases | Day 26 |
+| Internal | `apps/worker` poll/claim/heartbeat/prepare/hold | Dedicated worker process consumes the queue | Day 27 |
+| Internal | `apps/worker` graceful shutdown | Release STARTING, leave RUNNING to recovery | Day 27 |
+
+No public HTTP worker endpoints are exposed in Day 27.
 
 ### Ownership Path
 
@@ -240,10 +244,22 @@ Every execution resource resolves ownership as:
 
 Authorization uses `TenantAuthorizationService.authorizeProject(userId, projectId)` on every execution endpoint, consistent with A3 Steps 2.2–2.5.
 
+## Day 27 Worker Process (Foundation)
+
+Day 27 adds a dedicated execution worker process (`apps/worker`) that consumes the PostgreSQL queue. It is a separate NestJS application bootstrapped with `NestFactory.createApplicationContext` (no HTTP listener, no public worker API) and reuses `QueueService`/`PrismaService` from the API source via relative imports; no shared-package extraction or duplicate queue logic was introduced.
+
+- Loop: poll → `claimExecution(workerId, leaseDurationMs)` → heartbeat/lease renewal → `prepareExecution` → hold the execution in `STARTING` until shutdown/abort.
+- Preparation (`ExecutionPreparationService`) validates snapshot presence, ownership fields, the script content hash against the execution record, the snapshot hash via canonical JSON, and executor type/version. Preparation failure completes the execution `FAILED` with a specific preparation code and never requeues it (no workload has run).
+- The worker intentionally does **not** call `markRunning` and never transitions to `RUNNING`/`COMPLETED`: no k6 workload executes in Day 27. Day 28 wires the `Executor` (k6) and calls `markRunning()` with RUNNING heartbeats.
+- Graceful shutdown stops heartbeats, releases `STARTING` executions non-retry (worker/lease cleared; status remains `STARTING` so another worker can reclaim), and leaves `RUNNING` executions to stale-lease recovery with an explicit log; work is not abandoned.
+- Configuration: `WORKER_ID` (or a generated UUID), `WORKER_POLLING_INTERVAL_MS` (default 5000), `WORKER_MAX_CONCURRENT_EXECUTIONS` (default 5), `WORKER_LEASE_DURATION_MS` (default 300000), `WORKER_HEARTBEAT_INTERVAL_MS` (default 10000).
+- Snapshot integrity: PostgreSQL normalizes JSON key order on storage/read, so snapshot hashes use canonical sorted-key JSON (`canonicalJson`/`computeSnapshotHash` in `apps/api/src/execution/snapshot-hash.ts`) at both submission and worker verification. This fixes valid executions that would otherwise fail `snapshot_integrity_check_failed` on re-read.
+- Known limitation: the worker accesses PostgreSQL directly through the imported `PrismaService` using the API's database credentials and runs as a local process. The designed API-mediated, token-scoped, container-isolated worker boundary is not yet implemented (Day 28). No public worker HTTP endpoints exist.
+
 ## Assumptions
 
 - PostgreSQL is the single source of truth for execution state.
 - The API is the trust anchor; workers are untrusted.
 - Object storage (or API-served artifacts) holds execution results; no worker-to-worker state sharing.
 - No distributed state machine is implemented; state transitions are simple API-controlled updates.
-- No k6 worker execution engine or target traffic generation is implemented in Day 26.
+- Day 27 implements a dedicated worker process/foundation without a k6 runtime, scheduler, or target traffic; k6 execution, RUNNING transitions, scheduling, and containerized/API-mediated isolation are Day 28.

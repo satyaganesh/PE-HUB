@@ -4,6 +4,15 @@
 
 A Docker container alone does **not** provide complete isolation. The worker security boundary is established through defense-in-depth: non-root execution, resource limits, network restrictions, capability dropping, read-only filesystems, and absence of host access. Every control is required; no single control is sufficient.
 
+## Day 27 Implementation Status (Foundation)
+
+Day 27 implements a local worker process (`apps/worker`) that consumes the PostgreSQL queue, but the designed hardened execution boundary is **not yet active**:
+
+- The worker is a Node.js/NestJS process bootstrapped without HTTP; it has no public HTTP API and no k6 runtime or target traffic.
+- It imports `QueueService`/`PrismaService` from the API and accesses PostgreSQL directly using the API's database credentials. The design principle that the worker never talks directly to PostgreSQL/Redis and only uses the API does not hold in Day 27; this is a known deviation.
+- Container isolation (non-root, read-only rootfs, dropped capabilities, seccomp/AppArmor, no Docker socket/host mounts), resource limits, network egress policy, secrets-manager resolution, short-lived scoped tokens, and Docker runtime integration are Day 28. The worker currently runs with the environment's database privileges in the local/test environment.
+- Consequently, T-08's preventive control ("workers hold no DB credentials") is not yet satisfied by the Day 27 worker; direct DB access increases the blast radius of worker compromise. This is documented as a known limitation, not a claim of the designed boundary.
+
 ## Execution Environment Requirements
 
 | Control | Requirement | Rationale |
@@ -101,16 +110,19 @@ The design reduces SSRF risk but does **not guarantee** prevention. DNS rebindin
                                                [Target System]
 ```
 
-Worker never talks directly to PostgreSQL or Redis; it talks only to the API for job heartbeat and artifact upload, and to target systems per the allowlist.
+Worker never talks directly to PostgreSQL or Redis in the designed architecture; it talks only to the API for job heartbeat and artifact upload, and to target systems per the allowlist. Day 27 exception: the foundation worker imports `PrismaService`/`QueueService` from the API and accesses PostgreSQL directly with the API's database credentials; this is planned to be replaced by API-mediated, token-scoped access in Day 28.
 
 ## Assumptions
 
 - Container runtime supports non-root users, cgroups v2, and seccomp.
 - Worker host is dedicated or hardened; co-tenant containers on the same host are not trusted.
 - The API authenticates workers via short-lived scoped tokens; workers do not authenticate as end users.
+- Day 27 worker is a local process with direct PostgreSQL access and shared database credentials; the container/API-mediated assumptions above describe the Day 28 target architecture.
 
 ## Residual Risks
 
 - Container escape vulnerabilities in the runtime/kernel remain possible regardless of configuration.
 - Side-channel attacks (cache, timing) across co-tenant containers on the same host are not mitigated.
 - Malicious k6 scripts can still exhaust CPU/memory within their allocated limits; per-execution caps bound but do not eliminate impact.
+- Direct PostgreSQL access and shared credentials in the Day 27 worker mean worker compromise can reach the queue/database directly until Day 28 API-mediated/token-scoped access and container isolation are implemented.
+- No container/runtime isolation is active in Day 27; the sandbox controls in this document are design requirements for Day 28.

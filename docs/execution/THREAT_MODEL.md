@@ -4,7 +4,7 @@
 
 This threat model covers the Day 24 execution architecture and security foundation for PE Hub. It identifies threats to the performance-test execution subsystem, the components that execute k6 scripts, and the data flowing between the API, queue, workers, and target systems.
 
-No execution engine, worker, queue, or scheduler is implemented in Day 24. This document is a design artifact only.
+Day 24 was a design artifact only. Day 26 implemented the PostgreSQL queue foundation, and Day 27 added a local worker process that polls/claims/heartbeats/preparation-checks/holds STARTING executions with graceful shutdown. The Day 27 worker has no public HTTP API, no k6 runtime, and no target traffic, but it accesses PostgreSQL directly with the API's database credentials and has no container isolation yet (see Day 27 status below).
 
 ## Threat Inventory
 
@@ -58,6 +58,14 @@ SSRF prevention is **not guaranteed** by any single control. The following defen
 
 ### Guarantee statement
 SSRF risk is **reduced, not eliminated**. DNS rebinding, compromised DNS resolvers, and time-of-check-to-time-of-use gaps between validation and connection mean the design reduces but does not guarantee SSRF prevention. Continuous egress monitoring and alerts are required as a compensating detective control.
+
+## Day 27 Implementation Status (Foundation)
+
+Day 27 adds a local worker process (`apps/worker`) that polls/claims/heartbeats/preparation-checks/holds STARTING executions and shuts down gracefully. It has no public HTTP API, no k6 runtime, and no target traffic. However:
+
+- The worker accesses PostgreSQL directly through the imported `PrismaService` using the API's database credentials. T-08's preventive control that workers hold no DB credentials is therefore not yet satisfied; a compromised worker could directly read/modify queue state in Day 27.
+- Container isolation (non-root, read-only rootfs, seccomp, no Docker socket/host mounts, egress policy) and token-mediated API access are not active; they are Day 28 requirements. The threat-model controls remain design requirements until then.
+- No k6 execution or target traffic is generated, so T-01/T-03/T-07/T-10 runtime exposure is not yet realized; the queue/lease/prep/shutdown behavior is tested against PostgreSQL.
 
 ## Residual Risk Summary
 

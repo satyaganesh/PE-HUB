@@ -15,7 +15,7 @@ None. Day 24 produces documentation only. The existing 77-test A3 baseline must 
 
 ## Tests Implemented in Day 26
 
-Day 26 implements the PostgreSQL execution queue foundation with 36 integration tests in `test/execution-queue.e2e-spec.ts` across 18 describe blocks:
+Day 26 implements the PostgreSQL execution queue foundation with 52 integration tests in `test/execution-queue.e2e-spec.ts` across 19 describe blocks:
 
 | Test | Expected Result |
 |------|----------------|
@@ -85,18 +85,23 @@ Day 26 implements the PostgreSQL execution queue foundation with 36 integration 
 
 Implementation note: `heartbeat` uses a single atomic conditional `UPDATE` with predicates `id`, `workerId`, `status IN ('STARTING','RUNNING')`, `leaseExpiresAt > clock_timestamp()`, and an optional expected-version guard (`$1::int IS NULL OR version = $1::int`); it increments `version` and sets `lastHeartbeatAt`/`leaseExpiresAt` atomically via `clock_timestamp()`. It writes no execution event (lease renewal only).
 
-## Tests Planned for Day 27+
+### Day 27 — Dedicated worker process (foundation)
+
+`apps/worker/test/worker.e2e-spec.ts` has 19 tests across 10 describe blocks: configuration/startup (defaults, env overrides, DI wiring, health lifecycle), worker identity (UUID per instance, claims with configured ID), polling/claim integration (claims QUEUED and holds STARTING prepared; ignores non-QUEUED), concurrent workers (distinct ownership, no duplicates), maximum concurrency (claims up to the cap, no more), heartbeat renewal (lease extends while STARTING), lost-lease handling (heartbeat rejection aborts and leaves STARTING; recovery marks FAILED worker_crash without requeue), graceful shutdown (releases STARTING non-retry, no claims after shutdown, stops when idle), preparation failures (script hash mismatch, snapshot integrity, missing ownership field, and recovery of valid work after a prep failure), and no false RUNNING/COMPLETED status. The suite uses a real PostgreSQL test database, constructs the Nest application context and direct `WorkerService` instances, applies migrations via globalSetup, cleans tables in globalTeardown/beforeEach, uses no mocks, and uses deterministic polling/heartbeat/lease configurations. It verifies the canonical snapshot-hash path (API write + worker read) and that no execution reaches RUNNING/COMPLETED without a workload.
+
+## Tests Planned for Day 28+
 
 | Test | Expected Result | Milestone |
 |------|----------------|-----------|
 | Tenant A submits execution referencing Tenant B's TestScript | 403 Forbidden | Day 25+ (already tested via Execution API) |
 | Tenant A reads Tenant B's execution | 403 Forbidden | Day 25+ (already tested via Execution API) |
 | Unauthenticated POST /executions | 401 Unauthorized | Day 25+ (already tested via Execution API) |
-| k6 worker execution engine | k6 process launched and managed | Day 27 |
-| Scheduler | Periodic queue scanning and job dispatch | Day 27 |
-| Execution timeout enforcement | RUNNING → TIMED_OUT at max duration | Day 27+ |
-| Cancellation endpoint | POST /executions/:id/cancel | Day 27+ |
-| Artifact upload/download | GET /executions/:id/artifacts | Day 27+ |
+| Day 27 worker process foundation | Claim/lease/heartbeat/prepare/shutdown behavior verified against PostgreSQL | Day 27 (implemented) |
+| k6 worker execution engine | k6 process launched and managed via Executor; RUNNING/COMPLETED transitions | Day 28 |
+| Scheduler | Periodic queue scanning and job dispatch | Day 28 |
+| Execution timeout enforcement | RUNNING → TIMED_OUT at max duration | Day 28+ |
+| Cancellation endpoint | POST /executions/:id/cancel | Day 28+ |
+| Artifact upload/download | GET /executions/:id/artifacts | Day 28+ |
 
 
 ## Test Classification
@@ -119,3 +124,4 @@ Implementation note: `heartbeat` uses a single atomic conditional `UPDATE` with 
 - Tests that invoke Docker or container runtime to prove isolation (only config-level assertions are valid).
 - Tests that send actual network traffic to targets (no load testing).
 - Tests that assert worker crash recovery behavior without a worker implementation.
+- Day 27 worker-foundation tests do not execute k6, launch containers, or generate target traffic; they verify queue/lease/prepare/shutdown behavior against PostgreSQL.
