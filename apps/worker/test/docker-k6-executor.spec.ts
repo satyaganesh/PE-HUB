@@ -253,7 +253,8 @@ describe('DockerK6Executor', () => {
       );
       expect(lastInstrumentedScript).toContain('PEHUB_K6_SUMMARY_');
 
-      const cfg = docker.createContainer.mock.calls[0][0];
+      const calls = docker.createContainer.mock.calls;
+      const cfg = calls[calls.length - 1][0];
       expect(cfg.Image).toBeDefined();
       expect(cfg.HostConfig.ReadonlyRootfs).toBe(true);
       expect(cfg.HostConfig.CapDrop).toContain('ALL');
@@ -297,7 +298,7 @@ describe('DockerK6Executor', () => {
       expect(r.stderr).toContain('k6: boom');
     });
 
-    it('returns k6_runtime_error when container creation fails unexpectedly', async () => {
+    it('returns egress_proxy_unavailable when proxy container creation fails', async () => {
       const docker = (globalThis as any).__mockDocker;
       docker.createNetwork.mockReset().mockResolvedValue({});
       docker.createContainer.mockReset().mockRejectedValue(new Error('boom'));
@@ -307,7 +308,7 @@ describe('DockerK6Executor', () => {
       const r = await ex.run('exec-err', snap(SCRIPT, SCRIPT_HASH, 30));
 
       expect(r.outcome).toBe('FAILED');
-      expect(r.failureCode).toBe('k6_runtime_error');
+      expect(r.failureCode).toBe('egress_proxy_unavailable');
     });
 
     it('falls back to no seccomp when createContainer rejects with a seccomp error', async () => {
@@ -335,9 +336,9 @@ const docker = (globalThis as any).__mockDocker;
 
        expect(r.outcome).toBe('COMPLETED');
        if (process.platform !== 'win32') {
-         expect(seccompFlags).toEqual([true, false]);
+         expect(seccompFlags).toEqual([false, true, false]);
        } else {
-         expect(seccompFlags).toEqual([false]);
+         expect(seccompFlags).toEqual([false, false]);
        }
     });
 

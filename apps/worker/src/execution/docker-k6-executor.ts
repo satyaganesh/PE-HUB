@@ -32,6 +32,13 @@ import {
 } from './k6-runtime-config';
 import { validateDestination } from './ssrf-validator';
 import { validateRedirectChain } from './redirect-validator';
+import {
+  EGRESS_PROXY_IMAGE,
+  EGRESS_PROXY_PORT,
+  EGRESS_PROXY_MEMORY_BYTES,
+  EGRESS_PROXY_CPU_QUOTA,
+  EGRESS_PROXY_CPU_PERIOD,
+} from './k6-runtime-config';
 import { extractFileFromTar } from './tar-util';
 
 assertImmutableImagePin(K6_RUNTIME_IMAGE);
@@ -174,6 +181,25 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
 
     await this.ensureNetwork();
 
+    // Start egress proxy for destination-aware network enforcement
+    let proxyContainer: Docker.Container | undefined;
+    const proxyName = `egress-proxy-${executionId}`;
+    try {
+      proxyContainer = await this.createProxyContainer(executionId, approvedDestinations);
+      this.activeContainers.set(`proxy-${executionId}`, proxyContainer);
+      await proxyContainer.start();
+      this.logger.log('Egress proxy started', { executionId, proxyName });
+    } catch (proxyErr) {
+      this.logger.error('Egress proxy startup failed - execution rejected', {
+        executionId,
+        error: (proxyErr as Error).message,
+      });
+      if (proxyContainer) {
+        try { await proxyContainer.remove({ force: true }); } catch { /* best effort */ }
+      }
+      return this.failResult('egress_proxy_unavailable', `Egress proxy failed to start: ${(proxyErr as Error).message}`);
+    }
+
     let container: Docker.Container | undefined;
     const startedAt = new Date();
     try {
@@ -263,6 +289,13 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
       };
     } finally {
       await this.removeContainer(container);
+      // Clean up proxy container
+      const proxyContainer = this.activeContainers.get(`proxy-${executionId}`);
+      if (proxyContainer) {
+        try { await proxyContainer.stop({ t: 5 }); } catch { /* best effort */ }
+        try { await proxyContainer.remove({ force: true }); } catch { /* best effort */ }
+        this.activeContainers.delete(`proxy-${executionId}`);
+      }
       this.activeContainers.delete(executionId);
     }
   }
@@ -455,6 +488,12 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
         PidsLimit: DEFAULT_RUNTIME_LIMITS.pidsLimit,
         AutoRemove: false,
       },
+      Env: [
+        `HTTP_PROXY=http://egress-proxy-${executionId}:${EGRESS_PROXY_PORT}`,
+        `HTTPS_PROXY=http://egress-proxy-${executionId}:${EGRESS_PROXY_PORT}`,
+        `http_proxy=http://egress-proxy-${executionId}:${EGRESS_PROXY_PORT}`,
+        `https_proxy=http://egress-proxy-${executionId}:${EGRESS_PROXY_PORT}`,
+      ],
       Labels: {
         'pe-hub.executionId': executionId,
         'pe-hub.executor': K6_EXECUTOR_TYPE,
@@ -488,6 +527,41 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
        }
       throw err;
     }
+  }
+
+  private async createProxyContainer(
+    executionId: string,
+    approvedDestinations: string[],
+  ): Promise<Docker.Container> {
+    const proxyConfig = {
+      Image: EGRESS_PROXY_IMAGE,
+      Entrypoint: ['/bin/sh'],
+      Cmd: ['-c', 'node /proxy.js'],
+      User: '1000',
+      WorkingDir: '/app',
+      Tty: false,
+      Env: [
+        `APPROVED_DESTINATIONS=${JSON.stringify(approvedDestinations)}`,
+        `PROXY_PORT=${EGRESS_PROXY_PORT}`,
+      ],
+      HostConfig: {
+        NetworkMode: EXECUTION_NETWORK,
+        ReadonlyRootfs: true,
+        Tmpfs: { '/tmp': 'size=10M,mode=1777' },
+        CapDrop: ['ALL'],
+        Memory: EGRESS_PROXY_MEMORY_BYTES,
+        CpuQuota: EGRESS_PROXY_CPU_QUOTA,
+        CpuPeriod: EGRESS_PROXY_CPU_PERIOD,
+        PidsLimit: 32,
+        AutoRemove: false,
+      },
+      Labels: {
+        'pe-hub.executionId': executionId,
+        'pe-hub.component': 'egress-proxy',
+      },
+    } as Docker.ContainerCreateOptions;
+
+    return await this.docker.createContainer(proxyConfig);
   }
 
   private async runContainerUntilExit(
