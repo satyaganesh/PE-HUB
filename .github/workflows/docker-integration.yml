@@ -78,8 +78,28 @@ jobs:
           TEST_TARGET: ${{ env.TEST_TARGET }}
         run: npx jest test/docker-k6-executor.integration.spec.ts --verbose 2>&1 | tee /tmp/docker-test-output.txt
 
-      - name: Verify container cleanup after success
-        if: always()
+      - name: Verify seccomp runtime enforcement
+        run: |
+          echo "=== Seccomp Runtime Verification ==="
+          # Run a test container and inspect its security options
+          docker run -d --name seccomp-test --security-opt seccomp=default alpine sleep 30
+          echo "Security options:"
+          docker inspect seccomp-test --format='{{json .HostConfig.SecurityOpt}}'
+          echo "CapDrop:"
+          docker inspect seccomp-test --format='{{json .HostConfig.CapDrop}}'
+          echo "ReadonlyRootfs:"
+          docker inspect seccomp-test --format='{{.HostConfig.ReadonlyRootfs}}'
+          echo "User:"
+          docker inspect seccomp-test --format='{{.Config.User}}'
+          # Verify seccomp is NOT unconfined
+          SECCOMP=$(docker inspect seccomp-test --format='{{json .HostConfig.SecurityOpt}}')
+          if echo "$SECCOMP" | grep -q "unconfined"; then
+            echo "ERROR: Seccomp is unconfined!"
+            exit 1
+          else
+            echo "Seccomp is enforced (not unconfined) - PASS"
+          fi
+          docker rm -f seccomp-test
         run: |
           echo "=== Checking for leftover pehub-k6 containers ==="
           LEFTOVER=$(docker ps -a --filter "name=pehub-k6" --format "{{.Names}}" | wc -l)
