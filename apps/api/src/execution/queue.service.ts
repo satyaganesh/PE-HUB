@@ -85,35 +85,52 @@ export class QueueService {
     leaseDurationMs = DEFAULT_LEASE_DURATION_MS,
     expectedVersion?: number,
   ): Promise<void> {
-    // Conditional UPDATE guarded by the database clock (clock_timestamp()) so the
-    // lease-expiry check and the extension are atomic with no app-now gap. It
-    // covers both worker-owned pre-execution (STARTING) and running (RUNNING)
-    // executions, and rejects wrong worker, expired lease, terminal/other-status,
-    // and recovered/reassigned executions. When expectedVersion is supplied it
-    // enforces optimistic concurrency and rejects stale versions; when omitted
-    // the lease/worker/status guards apply and the version increment still gives
-    // optimistic concurrency for concurrent recovery. The version predicate is
-    // always present (via the IS NULL guard) so the conditional UPDATE always
-    // includes an expected-version check.
-    const expected = expectedVersion ?? null;
-    const affected = await this.prisma.$executeRaw`
-      UPDATE "Execution"
-      SET "lastHeartbeatAt" = clock_timestamp(),
-          "leaseExpiresAt" = clock_timestamp() + (${leaseDurationMs} * interval '1 millisecond'),
-          "version" = "version" + 1,
-          "updatedAt" = clock_timestamp()
-      WHERE "id" = ${executionId}
-        AND "workerId" = ${workerId}
-        AND "status" IN ('STARTING', 'RUNNING')
-        AND "leaseExpiresAt" > clock_timestamp()
-        AND (${expected}::int IS NULL OR "version" = ${expected}::int)
-    `;
+    await this.prisma.$transaction(async (tx) => {
+      // Acquire row lock to serialize with releaseExecution and prevent
+      // concurrent heartbeat/release from both succeeding.
+      const rows = await tx.$queryRaw<
+        Array<{ version: number; status: string; workerId: string | null; leaseExpiresAt: Date | null }>
+      >`
+        SELECT "version", "status", "workerId", "leaseExpiresAt"
+        FROM "Execution"
+        WHERE "id" = ${executionId}
+        FOR UPDATE
+      `;
 
-    if (affected === 0) {
-      throw new ForbiddenException(
-        'Heartbeat rejected: lease not owned by this worker, expired, stale version, or terminal state',
-      );
-    }
+      const execution = rows[0];
+      if (!execution) {
+        throw new NotFoundException('Execution not found');
+      }
+
+      if (execution.workerId !== workerId) {
+        throw new ForbiddenException('Heartbeat rejected: worker mismatch');
+      }
+      if (!['STARTING', 'RUNNING'].includes(execution.status)) {
+        throw new ForbiddenException('Heartbeat rejected: invalid status');
+      }
+      if (!execution.leaseExpiresAt || new Date(execution.leaseExpiresAt) <= new Date()) {
+        throw new ForbiddenException('Heartbeat rejected: lease expired');
+      }
+      if (expectedVersion !== undefined && execution.version !== expectedVersion) {
+        throw new ForbiddenException('Heartbeat rejected: version conflict');
+      }
+
+      const affected = await tx.$executeRaw`
+        UPDATE "Execution"
+        SET "lastHeartbeatAt" = clock_timestamp(),
+            "leaseExpiresAt" = clock_timestamp() + (${leaseDurationMs} * interval '1 millisecond'),
+            "version" = "version" + 1,
+            "updatedAt" = clock_timestamp()
+        WHERE "id" = ${executionId}
+          AND "workerId" = ${workerId}
+          AND "status" IN ('STARTING', 'RUNNING')
+          AND "leaseExpiresAt" > clock_timestamp()
+      `;
+
+      if (affected === 0) {
+        throw new ForbiddenException('Heartbeat rejected: conditional update failed');
+      }
+    });
   }
 
   async markRunning(workerId: string, executionId: string): Promise<void> {
@@ -232,11 +249,29 @@ export class QueueService {
       // there is no time-of-check/time-of-use gap between read and write.
       if (execution.attemptNumber < execution.maxRetries) {
         await this.prisma.$transaction(async (tx) => {
-          // Single parameterized conditional UPDATE. The lease predicate is
-          // evaluated by the database at mutation time via clock_timestamp(), so
-          // there is no app-now time-of-check/time-of-use gap. Every required
-          // predicate (id, workerId, status=STARTING, expected version, lease
-          // not expired at mutation time) is enforced atomically here.
+          // Acquire row lock to serialize with heartbeat
+          await tx.$queryRaw`
+            SELECT "id" FROM "Execution" WHERE "id" = ${executionId} FOR UPDATE
+          `;
+
+          // Re-read after lock to get current state
+          const current = await tx.execution.findUnique({ where: { id: executionId } });
+          if (!current) throw new NotFoundException('Execution not found');
+
+          // Re-validate all predicates with current state
+          if (current.workerId !== workerId) {
+            throw new ForbiddenException('Cannot retry: worker mismatch');
+          }
+          if (current.status !== 'STARTING') {
+            throw new ForbiddenException('Cannot retry: not in STARTING state');
+          }
+          if (!current.leaseExpiresAt || new Date(current.leaseExpiresAt) <= new Date()) {
+            throw new ForbiddenException('Cannot retry: lease expired');
+          }
+          if (current.version !== execution.version) {
+            throw new ForbiddenException('Cannot retry: version conflict');
+          }
+
           const affected = await tx.$executeRaw`
             UPDATE "Execution"
             SET "status" = 'QUEUED',
@@ -250,7 +285,7 @@ export class QueueService {
             WHERE "id" = ${executionId}
               AND "workerId" = ${workerId}
               AND "status" = 'STARTING'
-              AND "version" = ${execution.version}
+              AND "version" = ${current.version}
               AND "leaseExpiresAt" > clock_timestamp()
           `;
 
@@ -278,6 +313,9 @@ export class QueueService {
         // Identical conditional guards (id, workerId, status=STARTING, expected
         // version, lease not expired at DB mutation time via clock_timestamp()).
         await this.prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`
+            SELECT "id" FROM "Execution" WHERE "id" = ${executionId} FOR UPDATE
+          `;
           const affected = await tx.$executeRaw`
             UPDATE "Execution"
             SET "status" = 'FAILED',
