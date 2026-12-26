@@ -47,6 +47,8 @@ jobs:
 
       - name: Prisma validate
         working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
         run: npx prisma validate
 
       - name: Prisma generate
@@ -112,6 +114,8 @@ jobs:
 
       - name: Prisma validate
         working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
         run: npx prisma validate
 
       - name: Prisma generate
@@ -166,7 +170,7 @@ jobs:
 
       - name: Lint
         working-directory: apps/web
-        run: npm run lint
+        run: npx eslint
 
       - name: Typecheck
         working-directory: apps/web
@@ -185,6 +189,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: git diff --check
         run: |
