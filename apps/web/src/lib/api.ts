@@ -1,0 +1,106 @@
+import { apiJson, API_BASE, type ApiUser } from './auth';
+
+export { apiJson, API_BASE, type ApiUser };
+
+export interface Organization {
+  id: string;
+  name: string;
+  slug: string;
+  role: string;
+  createdAt: string;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  description?: string;
+  organizationId: string;
+  createdAt: string;
+}
+
+export interface Execution {
+  id: string;
+  organizationId: string;
+  projectId: string;
+  createdByUserId: string;
+  scriptId: string;
+  scriptVersion: number;
+  scriptContentHash: string;
+  workloadProfileId?: string;
+  scenarioId?: string;
+  executorType: string;
+  executorVersion: string;
+  status: 'CREATED' | 'VALIDATING' | 'QUEUED' | 'STARTING' | 'RUNNING' | 'STOPPING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'TIMED_OUT';
+  durationSeconds: number;
+  idempotencyKey?: string;
+  requestHash: string;
+  snapshot: Record<string, unknown>;
+  snapshotHash: string;
+  attemptNumber: number;
+  version: number;
+  failureCode?: string;
+  failureMessage?: string;
+  workerId?: string;
+  claimedAt?: string;
+  leaseExpiresAt?: string;
+  lastHeartbeatAt?: string;
+  maxRetries: number;
+  submittedAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function listOrganizations(): Promise<Organization[]> {
+  return apiJson<Organization[]>('/organizations');
+}
+
+export async function getOrganization(id: string): Promise<Organization> {
+  return apiJson<Organization>(`/organizations/${id}`);
+}
+
+export async function createOrganization(name: string): Promise<Organization> {
+  return apiJson<Organization>('/organizations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+}
+
+export async function listProjects(orgId: string): Promise<Project[]> {
+  return apiJson<Project[]>(`/organizations/${orgId}/projects`);
+}
+
+export async function createProject(orgId: string, name: string, description?: string): Promise<Project> {
+  return apiJson<Project>(`/organizations/${orgId}/projects`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, description }),
+  });
+}
+
+export async function listExecutions(): Promise<Execution[]> {
+  return apiJson<Execution[]>('/executions');
+}
+
+export async function getExecution(id: string): Promise<Execution> {
+  return apiJson<Execution>(`/executions/${id}`);
+}
+
+export async function createExecution(body: {
+  projectId: string;
+  scriptId: string;
+  durationSeconds: number;
+  [key: string]: unknown;
+}): Promise<Execution> {
+  return apiJson<Execution>('/executions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function getArtifactUrl(executionId: string, artifactType: string): Promise<string> {
+  return `${API_BASE}/executions/${executionId}/artifacts/${artifactType}`;
+}

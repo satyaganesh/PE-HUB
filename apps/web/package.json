@@ -16,18 +16,20 @@
   },
   "devDependencies": {
     "@tailwindcss/turbopack": "4.3.3",
-    "@types/node": "^20",
-    "@types/react": "^19",
-    "@types/react-dom": "^19",
-    "eslint": "^10",
-    "eslint-config-next": "16.5.0",
-    "tailwindcss": "4.3.3",
-    "typescript": "^5",
+    "@testing-library/dom": "^10.4.2",
     "@testing-library/jest-dom": "^6.4.0",
     "@testing-library/react": "^16.1.0",
     "@testing-library/user-event": "^14.5.0",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^4.3.0",
+    "eslint": "^10",
+    "eslint-config-next": "16.5.0",
+    "eslint-plugin-react": "^7.37.5",
     "jsdom": "^24.1.0",
+    "tailwindcss": "4.3.3",
+    "typescript": "^5",
     "vitest": "^2.1.0"
   }
 }
