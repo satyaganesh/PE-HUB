@@ -31,7 +31,7 @@ export async function validateRedirectChain(
     }
     visited.add(currentUrl);
 
-    let parsed: URL;
+    let parsed: globalThis.URL;
     try {
       parsed = new globalThis.URL(currentUrl);
     } catch {
