@@ -498,7 +498,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
           [RUNTIME_OUTPUT_DIR]: `size=${RUNTIME_OUTPUT_SIZE},mode=1777`,
         },
         CapDrop: DROPPED_CAPABILITIES,
-        ...(process.platform !== 'win32' && useSeccomp && SECCOMP_PROFILE !== 'default'
+        ...(process.platform !== 'win32' && useSeccomp
           ? { SecurityOpt: [`seccomp=${SECCOMP_PROFILE}`] }
           : {}),
         Memory: DEFAULT_RUNTIME_LIMITS.memoryBytes,
