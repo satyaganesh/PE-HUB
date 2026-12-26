@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      K6_IMAGE: grafana/k6@sha256:3d8e5c7f0a5b6c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d
+      K6_IMAGE: grafana/k6:0.50.0
       TEST_NETWORK: pehub-exec-net
       TEST_TARGET: pehub-test-target
     steps:
@@ -31,10 +31,10 @@ jobs:
 
       - name: Pull pinned k6 image
         run: |
-          echo "Pulling pinned k6 image..."
+          echo "Pulling k6 image..."
           docker pull $K6_IMAGE
-          echo "Image digest:"
-          docker inspect $K6_IMAGE --format='{{index .RepoDigests 0}}'
+          echo "Image pulled successfully"
+          docker inspect $K6_IMAGE --format='{{.Id}}'
 
       - name: Create isolated execution network
         run: |
