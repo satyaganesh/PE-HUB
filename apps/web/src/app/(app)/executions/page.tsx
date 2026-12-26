@@ -32,7 +32,6 @@ function ExecutionsContent() {
   const [executions, setExecutions] = useState<Execution[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [pollTimer, setPollTimer] = useState<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -64,12 +63,6 @@ function ExecutionsContent() {
       if (timer) clearInterval(timer);
     };
   }, [executions]);
-
-  useEffect(() => {
-    return () => {
-      if (pollTimer) clearInterval(pollTimer);
-    };
-  }, []);
 
   if (loading) {
     return (

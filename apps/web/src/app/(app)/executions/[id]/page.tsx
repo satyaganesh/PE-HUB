@@ -35,7 +35,6 @@ function ExecutionDetailContent({ id }: { id: string }) {
   const [execution, setExecution] = useState<Execution | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [pollTimer, setPollTimer] = useState<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -70,7 +69,7 @@ function ExecutionDetailContent({ id }: { id: string }) {
       mounted = false;
       if (timer) clearInterval(timer);
     };
-  }, [id, execution?.status]);
+  }, [id, execution]);
 
   if (loading) {
     return (
@@ -103,7 +102,6 @@ function ExecutionDetailContent({ id }: { id: string }) {
     );
   }
 
-  const isTerminal = TERMINAL_STATUSES.has(execution.status);
   const statusColor = STATUS_COLORS[execution.status] ?? STATUS_COLORS.CREATED;
   const hasUncertainTermination =
     execution.failureCode === 'execution_termination_unknown' ||
