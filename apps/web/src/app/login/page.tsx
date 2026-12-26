@@ -52,10 +52,11 @@ export default function LoginPage() {
         </h2>
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
+            <label htmlFor="login-email" className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
               Email
             </label>
             <input
+              id="login-email"
               type="email"
               required
               className="mt-1 block w-full rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-black dark:text-white focus:outline-none focus:ring-2 focus:ring-black dark:focus:ring-white"
@@ -64,10 +65,11 @@ export default function LoginPage() {
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
+            <label htmlFor="login-password" className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
               Password
             </label>
             <input
+              id="login-password"
               type="password"
               required
               minLength={8}

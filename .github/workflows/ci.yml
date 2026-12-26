@@ -128,7 +128,6 @@ jobs:
       - name: Typecheck
         working-directory: apps/worker
         run: npx tsc --noEmit
-
       - name: Lint
         working-directory: apps/worker
         run: npx eslint src/
@@ -173,6 +172,10 @@ jobs:
         working-directory: apps/web
         run: npx tsc --noEmit
 
+      - name: Frontend tests
+        working-directory: apps/web
+        run: npm test
+
       - name: Production build
         working-directory: apps/web
         run: npm run build
@@ -199,7 +202,7 @@ jobs:
           npx prisma validate
 
       - name: Secret scanning
-        uses: trufflesecurity/trufflehog@main
+        uses: trufflesecurity/trufflehog@v3.8.0
         with:
           path: ./
 

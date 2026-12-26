@@ -52,10 +52,11 @@ export default function RegisterPage() {
         )}
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
+            <label htmlFor="register-name" className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
               Full name
             </label>
             <input
+              id="register-name"
               type="text"
               className="mt-1 block w-full rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-black dark:text-white focus:outline-none focus:ring-2 focus:ring-black dark:focus:ring-white"
               value={name}
@@ -63,10 +64,11 @@ export default function RegisterPage() {
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
+            <label htmlFor="register-email" className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
               Email
             </label>
             <input
+              id="register-email"
               type="email"
               required
               className="mt-1 block w-full rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-2 text-black dark:text-white focus:outline-none focus:ring-2 focus:ring-black dark:focus:ring-white"
@@ -75,10 +77,11 @@ export default function RegisterPage() {
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
+            <label htmlFor="register-password" className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
               Password
             </label>
             <input
+              id="register-password"
               type="password"
               required
               minLength={8}
