@@ -4,13 +4,9 @@ import { AuthService } from './auth.service';
 import { RegisterDto, LoginDto } from './dto/auth.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
 import { CsrfGuard } from './csrf.guard';
-import * as crypto from 'crypto';
+import { generateCsrfToken } from './csrf.guard';
 
 const isProd = process.env.NODE_ENV === 'production';
-
-function generateCsrfToken(): string {
-  return crypto.randomBytes(32).toString('hex');
-}
 
 function setAuthCookies(res: Response, accessToken: string, refreshToken: string) {
   const csrfToken = generateCsrfToken();
