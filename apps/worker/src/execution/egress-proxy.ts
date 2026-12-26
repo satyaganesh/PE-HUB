@@ -19,8 +19,16 @@ export class EgressProxy {
   private server: Server;
   private connections = 0;
 
+  private healthServer: any;
+
+  // Add health endpoint to the HTTP server
   constructor(private options: EgressProxyOptions) {
     this.server = createServer((req, res) => {
+      if (req.url === '/health' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', policyLoaded: true, connections: this.connections }));
+        return;
+      }
       // HTTP proxy requests (non-CONNECT) are not allowed
       res.writeHead(403, { 'Content-Type': 'text/plain' });
       res.end('Direct HTTP proxy requests not allowed; use CONNECT for HTTPS');

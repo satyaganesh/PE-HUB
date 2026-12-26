@@ -1,0 +1,26 @@
+FROM node:20-alpine AS builder
+
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY tsconfig.json ./
+COPY src/ ./src/
+RUN npx tsc
+
+FROM node:20-alpine
+
+RUN addgroup -g 1000 proxy && adduser -u 1000 -G proxy -s /bin/sh -D proxy
+
+WORKDIR /app
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/node_modules ./node_modules
+COPY --from=builder /app/package.json ./
+
+USER proxy
+
+EXPOSE 3128
+
+HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=3 \
+  CMD wget -qO- http://localhost:3128/health || exit 1
+
+CMD ["node", "dist/execution/egress-proxy.js"]
