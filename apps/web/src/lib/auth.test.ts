@@ -1,32 +1,17 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { getToken, setToken, removeToken } from '@/lib/auth';
 
-describe('auth token storage', () => {
-  beforeEach(() => {
-    document.cookie = 'access_token=; Max-Age=0; Path=/; SameSite=Lax';
-  });
-
-  afterEach(() => {
-    document.cookie = 'access_token=; Max-Age=0; Path=/; SameSite=Lax';
-  });
-
-  it('getToken returns null when no cookie is set', () => {
+describe('auth', () => {
+  it('getToken always returns null (HttpOnly cookies, no JS access)', () => {
     expect(getToken()).toBeNull();
   });
 
-  it('getToken returns the token from the cookie', () => {
+  it('setToken is a no-op (backend issues HttpOnly cookies)', () => {
     setToken('test-token-123', 900);
-    expect(getToken()).toBe('test-token-123');
+    expect(getToken()).toBeNull();
   });
 
-  it('setToken writes cookie with token name', () => {
-    setToken('abc', 3600);
-    expect(document.cookie).toContain('access_token=abc');
-  });
-
-  it('removeToken clears the cookie', () => {
-    setToken('abc', 3600);
-    expect(getToken()).toBe('abc');
+  it('removeToken is a no-op (backend handles logout)', () => {
     removeToken();
     expect(getToken()).toBeNull();
   });

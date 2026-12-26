@@ -28,7 +28,7 @@ export default function LoginPage() {
         throw new Error(body.message || 'Invalid credentials');
       }
       const data = await res.json();
-      login(data.accessToken, data.user);
+      login(data.user);
       router.replace('/dashboard');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
