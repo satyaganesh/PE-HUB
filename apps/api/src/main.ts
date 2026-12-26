@@ -3,8 +3,19 @@ import { ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
+import { validateSecurityConfig } from './config/security-config.validator';
 
 async function bootstrap() {
+  // Validate security configuration before starting
+  const validation = validateSecurityConfig(process.env);
+  if (!validation.valid) {
+    console.error('Security configuration validation failed:');
+    for (const err of validation.errors) {
+      console.error(`  - ${err}`);
+    }
+    process.exit(1);
+  }
+
   const app = await NestFactory.create(AppModule);
   app.use(helmet());
   app.enableCors({ origin: process.env.CORS_ORIGIN?.split(',') ?? ['http://localhost:3000'], credentials: true });
