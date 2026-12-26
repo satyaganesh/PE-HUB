@@ -33,7 +33,7 @@ export async function validateRedirectChain(
 
     let parsed: URL;
     try {
-      parsed = new URL(currentUrl);
+      parsed = new globalThis.URL(currentUrl);
     } catch {
       return { allowed: false, reason: 'invalid_url', redirectCount };
     }

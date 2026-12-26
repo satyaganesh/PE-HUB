@@ -107,7 +107,7 @@ export class DockerK6Executor implements Executor {
     for (const dest of approvedDestinations) {
       let hostname: string;
       try {
-        const url = new URL(dest.includes('://') ? dest : `https://${dest}`);
+        const url = new globalThis.URL(dest.includes('://') ? dest : `https://${dest}`);
         hostname = url.hostname;
       } catch {
         throw new Error(`invalid_destination: ${dest} is not a valid URL`);
@@ -137,7 +137,7 @@ export class DockerK6Executor implements Executor {
     for (const dest of approvedDestinations) {
       let hostname: string;
       try {
-        const url = new URL(dest.includes('://') ? dest : `https://${dest}`);
+        const url = new globalThis.URL(dest.includes('://') ? dest : `https://${dest}`);
         hostname = url.hostname;
       } catch {
         return this.failResult('invalid_destination', `Invalid destination URL: ${dest}`);
