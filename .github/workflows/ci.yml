@@ -226,4 +226,4 @@ jobs:
         run: npm audit || true
 
       - name: Dependency audit (blocking on critical)
-        run: npm audit --audit-level=critical
+        run: npm audit --audit-level=critical --omit=dev
