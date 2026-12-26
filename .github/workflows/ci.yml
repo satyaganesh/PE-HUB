@@ -1,0 +1,210 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    name: API
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: pehub
+          POSTGRES_DB: pehub_test
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pehub_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install ESLint (transient, not in package.json)
+        run: npm install --no-save eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin
+        working-directory: apps/api
+
+      - name: Prisma validate
+        working-directory: apps/api
+        run: npx prisma validate
+
+      - name: Prisma generate
+        working-directory: apps/api
+        run: npx prisma generate
+
+      - name: Prisma migrate deploy
+        working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
+          NODE_ENV: test
+        run: npx prisma migrate deploy
+
+      - name: Typecheck
+        working-directory: apps/api
+        run: npx tsc --noEmit
+
+      - name: Lint
+        working-directory: apps/api
+        run: npx eslint src/
+
+      - name: API unit and integration tests
+        working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
+          NODE_ENV: test
+        run: npm test
+
+      - name: Production build
+        working-directory: apps/api
+        run: npm run build
+
+  worker:
+    name: Worker
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: pehub
+          POSTGRES_DB: pehub_test
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pehub_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install ESLint (transient, not in package.json)
+        run: npm install --no-save eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin
+        working-directory: apps/worker
+
+      - name: Prisma validate
+        working-directory: apps/api
+        run: npx prisma validate
+
+      - name: Prisma generate
+        working-directory: apps/api
+        run: npx prisma generate
+
+      - name: Prisma migrate deploy
+        working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
+          NODE_ENV: test
+        run: npx prisma migrate deploy
+
+      - name: Typecheck
+        working-directory: apps/worker
+        run: npx tsc --noEmit
+
+      - name: Lint
+        working-directory: apps/worker
+        run: npx eslint src/
+
+      - name: Worker unit and integration tests
+        working-directory: apps/worker
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
+          NODE_ENV: test
+        run: npm test
+
+      - name: Docker executor tests
+        working-directory: apps/worker
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
+          NODE_ENV: test
+        run: npx jest test/docker-k6-executor.spec.ts
+
+      - name: Production build
+        working-directory: apps/worker
+        run: npm run build
+
+  web:
+    name: Web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        working-directory: apps/web
+        run: npm run lint
+
+      - name: Typecheck
+        working-directory: apps/web
+        run: npx tsc --noEmit
+
+      - name: Production build
+        working-directory: apps/web
+        run: npm run build
+
+  repo-checks:
+    name: Repository & Security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: git diff --check
+        run: |
+          if [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            git diff --check ${{ github.event.before }} ${{ github.sha }}
+          else
+            git fetch origin ${{ github.base_ref || 'main' }}
+            git diff --check origin/${{ github.base_ref || 'main' }}...HEAD
+          fi
+
+      - name: Prisma schema validation
+        working-directory: apps/api
+        run: |
+          npm ci
+          npx prisma validate
+
+      - name: Secret scanning
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+
+      - name: Dependency audit (report all)
+        run: npm audit || true
+
+      - name: Dependency audit (blocking on critical)
+        run: npm audit --audit-level=critical
