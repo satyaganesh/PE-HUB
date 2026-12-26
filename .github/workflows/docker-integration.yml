@@ -14,6 +14,7 @@ jobs:
     timeout-minutes: 30
     env:
       K6_IMAGE: grafana/k6:0.50.0
+      PROXY_IMAGE: pe-hub-egress-proxy:latest
       TEST_NETWORK: pehub-exec-net
       TEST_TARGET: pehub-test-target
     steps:
@@ -29,12 +30,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Pull k6 image
+      - name: Build proxy image
         run: |
-          echo "Pulling k6 image..."
-          docker pull $K6_IMAGE
-          echo "Image ID:"
-          docker inspect $K6_IMAGE --format='{{.Id}}'
+          echo "Building proxy image from Dockerfile.proxy..."
+          docker build -t pe-hub-egress-proxy:latest -f apps/worker/Dockerfile.proxy apps/worker
+          echo "Image digest:"
+          docker inspect pe-hub-egress-proxy:latest --format='{{.Id}}'
+          echo "Image user:"
+          docker inspect pe-hub-egress-proxy:latest --format='{{.Config.User}}'
 
       - name: Create isolated execution network
         run: |
