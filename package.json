@@ -13,8 +13,5 @@
   },
   "engines": {
     "node": ">=20"
-  },
-  "devDependencies": {
-    "eslint": "^10.17.0"
   }
 }
