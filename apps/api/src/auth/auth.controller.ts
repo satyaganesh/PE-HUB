@@ -3,10 +3,17 @@ import { Response } from 'express';
 import { AuthService } from './auth.service';
 import { RegisterDto, LoginDto } from './dto/auth.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
+import { CsrfGuard } from './csrf.guard';
+import * as crypto from 'crypto';
 
 const isProd = process.env.NODE_ENV === 'production';
 
+function generateCsrfToken(): string {
+  return crypto.randomBytes(32).toString('hex');
+}
+
 function setAuthCookies(res: Response, accessToken: string, refreshToken: string) {
+  const csrfToken = generateCsrfToken();
   res.cookie('access_token', accessToken, {
     httpOnly: true,
     secure: isProd,
@@ -21,14 +28,23 @@ function setAuthCookies(res: Response, accessToken: string, refreshToken: string
     path: '/auth/refresh',
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
+  res.cookie('csrf_token', csrfToken, {
+    httpOnly: false,
+    secure: isProd,
+    sameSite: 'strict',
+    path: '/',
+    maxAge: 15 * 60 * 1000,
+  });
 }
 
 function clearAuthCookies(res: Response) {
   res.clearCookie('access_token', { path: '/' });
   res.clearCookie('refresh_token', { path: '/auth/refresh' });
+  res.clearCookie('csrf_token', { path: '/' });
 }
 
 @Controller('auth')
+@UseGuards(CsrfGuard)
 export class AuthController {
   constructor(private auth: AuthService) {}
 
@@ -71,4 +87,3 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   me(@Request() req: any) { return this.auth.me(req.user.sub); }
 }
-
