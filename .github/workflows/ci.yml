@@ -53,6 +53,8 @@ jobs:
 
       - name: Prisma generate
         working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
         run: npx prisma generate
 
       - name: Prisma migrate deploy
@@ -120,6 +122,8 @@ jobs:
 
       - name: Prisma generate
         working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
         run: npx prisma generate
 
       - name: Prisma migrate deploy
@@ -168,6 +172,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install ESLint (transient, not in package.json)
+        run: npm install --no-save eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin
+        working-directory: apps/web
+
       - name: Lint
         working-directory: apps/web
         run: npx eslint
@@ -203,6 +211,8 @@ jobs:
 
       - name: Prisma schema validation
         working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
         run: |
           npm ci
           npx prisma validate
