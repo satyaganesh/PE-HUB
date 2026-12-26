@@ -30,6 +30,8 @@ import {
   K6_CONTAINER_WORKDIR,
   assertImmutableImagePin,
 } from './k6-runtime-config';
+import { validateDestination } from './ssrf-validator';
+import { validateRedirectChain } from './redirect-validator';
 import { extractFileFromTar } from './tar-util';
 
 assertImmutableImagePin(K6_RUNTIME_IMAGE);
@@ -99,6 +101,22 @@ export class DockerK6Executor implements Executor {
     if (typeof s.script.contentHash !== 'string' || s.script.contentHash.length === 0) {
       throw new Error('missing_script_content_hash: snapshot script has no contentHash');
     }
+
+    // SSRF validation: validate all approved destinations
+    const approvedDestinations = s.approvedDestinations ?? [];
+    for (const dest of approvedDestinations) {
+      let hostname: string;
+      try {
+        const url = new URL(dest.includes('://') ? dest : `https://${dest}`);
+        hostname = url.hostname;
+      } catch {
+        throw new Error(`invalid_destination: ${dest} is not a valid URL`);
+      }
+      const result = await validateDestination(hostname);
+      if (!result.allowed) {
+        throw new Error(`ssrf_blocked: destination ${dest} blocked: ${result.reason}`);
+      }
+    }
   }
 
   async run(executionId: string, snapshot: unknown): Promise<ExecutionResult> {
@@ -112,6 +130,22 @@ export class DockerK6Executor implements Executor {
     const originalHash = createHash('sha256').update(script).digest('hex');
     if (originalHash !== s.script?.contentHash) {
       return this.failResult('script_content_hash_mismatch', 'Script content hash does not match snapshot');
+    }
+
+    // Re-validate approved destinations at connection time (DNS rebinding protection)
+    const approvedDestinations = s.approvedDestinations ?? [];
+    for (const dest of approvedDestinations) {
+      let hostname: string;
+      try {
+        const url = new URL(dest.includes('://') ? dest : `https://${dest}`);
+        hostname = url.hostname;
+      } catch {
+        return this.failResult('invalid_destination', `Invalid destination URL: ${dest}`);
+      }
+      const result = await validateDestination(hostname);
+      if (!result.allowed) {
+        return this.failResult('ssrf_blocked', `Destination ${dest} blocked at connection time: ${result.reason}`);
+      }
     }
 
     // Check if script already defines handleSummary (do not overwrite)
