@@ -85,7 +85,7 @@ export class CsrfGuard implements CanActivate {
       const referer = req.headers.referer;
       if (referer) {
         try {
-          const refOrigin = new URL(referer).origin;
+          const refOrigin = new globalThis.URL(referer).origin;
           if (!allowedOrigins.includes(refOrigin)) {
             throw new ForbiddenException('CSRF: invalid referer');
           }
