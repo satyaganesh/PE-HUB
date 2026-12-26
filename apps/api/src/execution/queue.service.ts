@@ -117,13 +117,43 @@ export class QueueService {
   }
 
   async markRunning(workerId: string, executionId: string): Promise<void> {
+    // Pre-read for early not-found feedback only. All authorization predicates
+    // are enforced atomically by the conditional UPDATE below.
     const execution = await this.prisma.execution.findUnique({ where: { id: executionId } });
     if (!execution) throw new NotFoundException('Execution not found');
-    if (execution.workerId !== workerId) {
-      throw new ForbiddenException('Execution not owned by this worker');
+
+    // Atomic conditional UPDATE enforces: execution ID, worker ownership,
+    // expected current status (STARTING), and expected version. No lease check
+    // is needed here — the lease was established at claim time.
+    const affected = await this.prisma.$executeRaw`
+      UPDATE "Execution"
+      SET "status" = 'RUNNING',
+          "version" = "version" + 1,
+          "updatedAt" = clock_timestamp(),
+          "startedAt" = clock_timestamp()
+      WHERE "id" = ${executionId}
+        AND "workerId" = ${workerId}
+        AND "status" = 'STARTING'
+        AND "version" = ${execution.version}
+    `;
+
+    if (affected === 0) {
+      throw new ForbiddenException(
+        `Cannot mark execution ${executionId} RUNNING: not owned, wrong status, ` +
+          'or version conflict',
+      );
     }
-    await this.transitionState(workerId, execution, 'STARTING', 'RUNNING', {
-      startedAt: new Date(),
+
+    await this.prisma.executionEvent.create({
+      data: {
+        executionId,
+        eventType: 'status_change',
+        previousStatus: execution.status,
+        newStatus: 'RUNNING',
+        actorType: 'WORKER',
+        actorId: workerId,
+        details: `Transition STARTING → RUNNING`,
+      },
     });
   }
 
@@ -134,25 +164,55 @@ export class QueueService {
     failureCode?: string,
     failureMessage?: string,
   ): Promise<void> {
+    // Pre-read for early not-found feedback only. All authorization and
+    // lease-validity predicates are enforced atomically by the conditional
+    // UPDATE below using the database clock.
     const execution = await this.prisma.execution.findUnique({ where: { id: executionId } });
     if (!execution) throw new NotFoundException('Execution not found');
 
-    if (TERMINAL_STATES.includes(execution.status as ExecutionStatus)) {
-      throw new ConflictException(`Execution already in terminal state: ${execution.status}`);
+    // Atomic conditional UPDATE enforces every predicate at the database level:
+    // execution ID, worker ownership, expected current status, unexpired lease
+    // (database clock), and expected version (optimistic concurrency).
+    const affected = await this.prisma.$executeRaw`
+      UPDATE "Execution"
+      SET "status" = ${outcome},
+          "version" = "version" + 1,
+          "updatedAt" = clock_timestamp(),
+          "completedAt" = clock_timestamp(),
+          "workerId" = NULL,
+          "claimedAt" = NULL,
+          "leaseExpiresAt" = NULL,
+          "lastHeartbeatAt" = NULL,
+          "failureCode" = ${failureCode ?? null},
+          "failureMessage" = ${failureMessage ?? null}
+      WHERE "id" = ${executionId}
+        AND "workerId" = ${workerId}
+        AND "status" = ${execution.status}
+        AND "version" = ${execution.version}
+        AND "leaseExpiresAt" > clock_timestamp()
+    `;
+
+    if (affected === 0) {
+      // Could not atomically satisfy all predicates: worker mismatch, wrong
+      // status, expired lease, or version conflict. Do not create a terminal
+      // event — no misleading event record for a transition that did not occur.
+      throw new ForbiddenException(
+        `Cannot transition execution ${executionId}: not owned, wrong status, ` +
+          'expired lease, or version conflict',
+      );
     }
 
-    if (execution.workerId !== workerId) {
-      throw new ForbiddenException('Execution not owned by this worker');
-    }
-
-    await this.transitionState(workerId, execution, execution.status, outcome, {
-      failureCode,
-      failureMessage,
-      completedAt: new Date(),
-      workerId: null,
-      claimedAt: null,
-      leaseExpiresAt: null,
-      lastHeartbeatAt: null,
+    // Create terminal event only after the conditional update succeeded.
+    await this.prisma.executionEvent.create({
+      data: {
+        executionId,
+        eventType: 'status_change',
+        previousStatus: execution.status,
+        newStatus: outcome,
+        actorType: workerId ? 'WORKER' : 'SYSTEM',
+        actorId: workerId ?? null,
+        details: `Transition ${execution.status} → ${outcome}`,
+      },
     });
   }
 

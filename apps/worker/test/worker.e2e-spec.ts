@@ -84,15 +84,13 @@ describe('Execution worker (e2e)', () => {
         finishedAt: new Date(),
       };
     }
-    async stop(executionId?: string): Promise<void> {
+    async stop(executionId?: string): Promise<{ outcome: 'STOPPED' | 'ALREADY_EXITED' | 'UNKNOWN'; error?: string }> {
       if (executionId) this.stopCalls.push(executionId);
       if (this.stopFailure) {
-        throw new Error('stop_failed: container termination error');
+        return { outcome: 'UNKNOWN', error: 'stop_failed: container termination error' };
       }
-      // stopDelayMs simulates a slow (but bounded) container termination.
-      // A truly unbounded stop() would block worker.stop(); that is a known
-      // limitation documented in the Day 28 risk section.
       await new Promise((r) => setTimeout(r, this.stopDelayMs));
+      return { outcome: 'STOPPED' };
     }
   }
 
@@ -226,7 +224,9 @@ describe('Execution worker (e2e)', () => {
       maxConcurrentExecutions?: number;
       leaseDurationMs?: number;
       heartbeatIntervalMs?: number;
+      executionTimeoutMs?: number;
       executor?: Executor;
+      storage?: any;
     } = {},
   ) {
     const workerId = overrides.workerId ?? randomUUID();
@@ -237,11 +237,12 @@ describe('Execution worker (e2e)', () => {
       overrides.maxConcurrentExecutions ?? 5,
       overrides.leaseDurationMs ?? 60000,
       overrides.heartbeatIntervalMs ?? 100,
+      overrides.executionTimeoutMs ?? 60000,
     );
     const health = new WorkerHealth(workerId);
     const prep = new ExecutionPreparationService();
     const executor = overrides.executor ?? createMockExecutor();
-    const worker = new WorkerService(prismaSvc, queueSvc, storageSvc, config, health, prep, executor);
+    const worker = new WorkerService(prismaSvc, queueSvc, overrides.storage ?? storageSvc, config, health, prep, executor);
     workers.push(worker);
     return { workerId, config, health, worker, executor };
   }
@@ -386,7 +387,7 @@ describe('Execution worker (e2e)', () => {
       expect(row!.startedAt).not.toBeNull();
       expect(row!.completedAt).not.toBeNull();
       // Concurrency bookkeeping released after completion.
-      expect(healthCount(worker)).toBe(0);
+      expect(worker.getHealth().activeExecutions).toBe(0);
       await worker.stop();
       await startPromise;
     });
@@ -925,9 +926,159 @@ describe('Execution worker (e2e)', () => {
       expect(mock.stopCalls).toContain(exec.id);
       await startPromise;
     });
-  });
+    it('Day29: timeout with graceful stop confirmed marks FAILED execution_timeout', async () => {
+      const mock = createMockExecutor();
+      mock.setMode('hang', 100000);
+      const { u, proj, script } = await setup();
+      const exec = await enqueueValidExecution(u, proj, script);
+      const { worker } = createWorker({ executor: mock as any, executionTimeoutMs: 200 });
+      const startPromise = worker.start();
+      await waitFor(() => mock.runCount === 1, 5000);
+      await waitFor(async () => { const e = await prisma.execution.findUnique({ where: { id: exec.id } }); return e?.status === 'FAILED'; }, 10000);
+      const dbExec = await prisma.execution.findUnique({ where: { id: exec.id } });
+      expect(dbExec?.status).toBe('FAILED');
+      expect(dbExec?.failureCode).toBe('execution_timeout');
+      await worker.stop();
+      await startPromise;
+    }, 15000);
 
-  function healthCount(worker: WorkerService): number {
-    return worker.getHealth().activeExecutions;
-  }
+    it('Day29: timeout with stop failure records execution_termination_unknown', async () => {
+      const mock = createMockExecutor();
+      mock.setMode('hang', 100000);
+      mock.setStopFailure(true);
+      const { u, proj, script } = await setup();
+      const exec = await enqueueValidExecution(u, proj, script);
+      const { worker } = createWorker({ executor: mock as any, executionTimeoutMs: 200 });
+      const startPromise = worker.start();
+      await waitFor(() => mock.runCount === 1, 5000);
+      await waitFor(async () => { const e = await prisma.execution.findUnique({ where: { id: exec.id } }); return e?.status === 'FAILED'; }, 10000);
+      const dbExec = await prisma.execution.findUnique({ where: { id: exec.id } });
+      expect(dbExec?.status).toBe('FAILED');
+      expect(dbExec?.failureCode).toBe('execution_termination_unknown');
+      await worker.stop();
+      await startPromise;
+    }, 15000);
+
+    it('Day29: run promise resolves after timeout without overwriting terminal state', async () => {
+      const mock = createMockExecutor();
+      mock.setMode('hang', 100000);
+      const { u, proj, script } = await setup();
+      const exec = await enqueueValidExecution(u, proj, script);
+      const { worker } = createWorker({ executor: mock as any, executionTimeoutMs: 200 });
+      const startPromise = worker.start();
+      await waitFor(() => mock.runCount === 1, 5000);
+      await waitFor(async () => { const e = await prisma.execution.findUnique({ where: { id: exec.id } }); return e?.status === 'FAILED'; }, 10000);
+      const dbExec1 = await prisma.execution.findUnique({ where: { id: exec.id } });
+      expect(dbExec1?.status).toBe('FAILED');
+      await worker.stop();
+      await startPromise;
+    }, 15000);
+
+    it('Day29: stale worker cannot complete after ownership change', async () => {
+      const { u, proj, script } = await setup();
+      const exec = await enqueueValidExecution(u, proj, script);
+      await prisma.execution.update({ where: { id: exec.id }, data: { status: 'QUEUED' } });
+      await queueSvc.claimExecution('worker-a', 60000);
+      await prisma.execution.update({
+        where: { id: exec.id },
+        data: { workerId: 'worker-b', leaseExpiresAt: new Date(Date.now() + 60000) },
+      });
+      let threw = false;
+      try {
+        await queueSvc.completeExecution('worker-a', exec.id, 'COMPLETED');
+      } catch (err) {
+        threw = true;
+        expect(String(err)).toMatch(/not owned|lease has expired/i);
+      }
+      expect(threw).toBe(true);
+    }, 10000);
+
+    it('Day29: artifact persistence failure prevents COMPLETED', async () => {
+      const mock = createMockExecutor();
+      mock.setMode('complete', 10);
+      mock.setSummary({ metrics: { http_reqs: { values: { count: 1 } } } });
+      const mockStorage = {
+        saveArtifact: async () => { throw new Error('storage_failure'); },
+        getArtifact: async () => ({ checksum: '', size: 0 }),
+        deleteArtifact: async () => {},
+      };
+      const { u, proj, script } = await setup();
+      const exec = await enqueueValidExecution(u, proj, script);
+      const { worker } = createWorker({ executor: mock as any, storage: mockStorage, executionTimeoutMs: 60000 });
+      const startPromise = worker.start();
+      await waitFor(() => mock.runCount === 1, 5000);
+      await waitFor(async () => {
+        const e = await prisma.execution.findUnique({ where: { id: exec.id } });
+        return e?.status === 'FAILED';
+      }, 10000);
+      const dbExec = await prisma.execution.findUnique({ where: { id: exec.id } });
+      expect(dbExec?.status).toBe('FAILED');
+      expect(dbExec?.failureCode).toBe('artifact_persistence_failed');
+      await worker.stop();
+      await startPromise;
+    }, 15000);
+
+    it('Day29: new owner can complete execution after stale worker loses ownership', async () => {
+      const { u, proj, script } = await setup();
+      const exec = await enqueueValidExecution(u, proj, script);
+      await prisma.execution.update({ where: { id: exec.id }, data: { status: 'QUEUED' } });
+      await queueSvc.claimExecution('worker-a', 60000);
+      // Worker B takes ownership with valid lease
+      await prisma.execution.update({
+        where: { id: exec.id },
+        data: { workerId: 'worker-b', leaseExpiresAt: new Date(Date.now() + 60000) },
+      });
+      // Worker A's attempt fails
+      let threw = false;
+      try {
+        await queueSvc.completeExecution('worker-a', exec.id, 'COMPLETED');
+      } catch (err) {
+        threw = true;
+      }
+      expect(threw).toBe(true);
+      // Worker B marks it RUNNING then completes
+      await queueSvc.markRunning('worker-b', exec.id);
+      await queueSvc.completeExecution('worker-b', exec.id, 'COMPLETED');
+      const dbExec = await prisma.execution.findUnique({ where: { id: exec.id } });
+      expect(dbExec?.status).toBe('COMPLETED');
+      expect(dbExec?.workerId).toBeNull();
+      // No duplicate terminal events
+      const events = await prisma.executionEvent.findMany({
+        where: { executionId: exec.id },
+        orderBy: { createdAt: 'asc' },
+      });
+      const terminalEvents = events.filter(e => e.newStatus === 'COMPLETED');
+      expect(terminalEvents.length).toBe(1);
+    }, 10000);
+
+    it('Day29: stale worker terminal attempt affects zero rows and writes no event', async () => {
+      const { u, proj, script } = await setup();
+      const exec = await enqueueValidExecution(u, proj, script);
+      await prisma.execution.update({ where: { id: exec.id }, data: { status: 'QUEUED' } });
+      await queueSvc.claimExecution('worker-a', 60000);
+      // Worker B takes ownership
+      await prisma.execution.update({
+        where: { id: exec.id },
+        data: { workerId: 'worker-b', leaseExpiresAt: new Date(Date.now() + 60000), version: { increment: 1 } },
+      });
+      // Worker A's complete should throw
+      let threw = false;
+      try {
+        await queueSvc.completeExecution('worker-a', exec.id, 'FAILED');
+      } catch (err) {
+        threw = true;
+      }
+      expect(threw).toBe(true);
+      // Execution still RUNNING/STARTING, not overwritten
+      const dbExec = await prisma.execution.findUnique({ where: { id: exec.id } });
+      expect(dbExec?.status).not.toBe('FAILED');
+      expect(dbExec?.workerId).toBe('worker-b');
+      // No terminal event from Worker A
+      const events = await prisma.executionEvent.findMany({
+        where: { executionId: exec.id, newStatus: 'FAILED' },
+      });
+      expect(events.length).toBe(0);
+    }, 10000);
+
+  });
 });

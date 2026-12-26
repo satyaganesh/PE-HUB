@@ -18,6 +18,13 @@ export interface ExecutionResult {
   }>;
 }
 
+export type TerminationOutcome = 'STOPPED' | 'ALREADY_EXITED' | 'UNKNOWN';
+
+export interface TerminationResult {
+  readonly outcome: TerminationOutcome;
+  readonly error?: string;
+}
+
 export interface Executor {
   readonly type: string;
   readonly version: string;
@@ -35,9 +42,10 @@ export interface Executor {
   run(executionId: string, snapshot: unknown): Promise<ExecutionResult>;
 
   /**
-   * Request a graceful stop of an in-flight execution.
+   * Request termination of an in-flight execution.
+   * Returns an explicit outcome: STOPPED (confirmed), ALREADY_EXITED, or UNKNOWN.
    */
-  stop(executionId: string): Promise<void>;
+  stop(executionId: string): Promise<TerminationResult>;
 }
 
 export const K6_EXECUTOR_TYPE = 'k6';

@@ -6,7 +6,7 @@ import { Execution, ExecutionStatus } from '@prisma/client';
 import { PrismaService } from '../../../api/src/prisma/prisma.service';
 import { QueueService } from '../../../api/src/execution/queue.service';
 import { computeSnapshotHash } from '../../../api/src/execution/snapshot-hash';
-import { ExecutionResult, Executor, K6_EXECUTOR_TYPE } from './executor.interface';
+import { ExecutionResult, Executor, K6_EXECUTOR_TYPE, TerminationResult, TerminationOutcome } from './executor.interface';
 import {
   K6_RUNTIME_IMAGE,
   K6_RUNTIME_VERSION,
@@ -233,21 +233,126 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     }
   }
 
-  async stop(executionId: string): Promise<void> {
+  async stop(executionId: string): Promise<TerminationResult> {
     const container = this.activeContainers.get(executionId);
-    if (!container) return;
-    this.logger.warn('Stopping k6 runtime container for execution', { executionId });
-    try {
-      await container.stop({ t: 5 });
-    } catch {
-      // ignore stop errors; removal below is best-effort too
+    if (!container) {
+      // Container not tracked in memory. Attempt to find it via Docker by label
+      // before concluding it has already exited. Absence from the in-memory map
+      // alone is NOT proof of termination.
+      try {
+        const containers = await this.docker.listContainers({
+          all: true,
+          filters: { label: [`pe-hub.executionId=${executionId}`] },
+        });
+        if (containers.length === 0) {
+          // No container with this execution ID exists in Docker at all.
+          // This could mean it was already removed or never created.
+          // Cannot reliably establish it is not still running elsewhere,
+          // so return UNKNOWN rather than falsely claiming ALREADY_EXITED.
+          return { outcome: 'UNKNOWN', error: 'container_not_tracked_and_not_found_in_docker' };
+        }
+        // Found a container; inspect it.
+        const found = this.docker.getContainer(containers[0].Id);
+        const info = await found.inspect();
+        if (!info.State.Running) {
+          this.activeContainers.delete(executionId);
+          return { outcome: 'ALREADY_EXITED' };
+        }
+        // Still running; proceed to stop it below using the found container.
+        // Fall through to normal stop logic with this container.
+        return await this.stopContainer(found, executionId);
+      } catch {
+        // Docker inspection failed; cannot establish state.
+        return { outcome: 'UNKNOWN', error: 'docker_inspection_failed' };
+      }
     }
+
+    return await this.stopContainer(container, executionId);
+  }
+
+  private async stopContainer(container: Docker.Container, executionId: string): Promise<TerminationResult> {
+    let terminationOutcome: TerminationOutcome = 'UNKNOWN';
+    let cleanupError: string | undefined;
+
+    // 1. Request graceful termination with bounded timeout.
+    try {
+      await Promise.race([
+        container.stop({ t: 5 }),
+        new Promise<void>((_, reject) =>
+          setTimeout(() => reject(new Error('stop_timeout')), 10_000),
+        ),
+      ]);
+      terminationOutcome = 'STOPPED';
+    } catch (err) {
+      const msg = String(err);
+      const isAlreadyStopped =
+        msg.includes('already stopped') ||
+        msg.includes('is not running') ||
+        msg.includes('404');
+
+      if (!isAlreadyStopped) {
+        try {
+          await Promise.race([
+            container.kill({ signal: 'SIGKILL' }),
+            new Promise<void>((_, reject) =>
+              setTimeout(() => reject(new Error('kill_timeout')), 5_000),
+            ),
+          ]);
+          terminationOutcome = 'STOPPED';
+        } catch (killErr) {
+          try {
+            const info = await container.inspect();
+            if (!info.State.Running) {
+              terminationOutcome = 'ALREADY_EXITED';
+            } else {
+              terminationOutcome = 'UNKNOWN';
+            }
+          } catch {
+            terminationOutcome = 'UNKNOWN';
+          }
+        }
+      } else {
+        try {
+          const info = await container.inspect();
+          if (!info.State.Running) {
+            terminationOutcome = 'ALREADY_EXITED';
+          } else {
+            terminationOutcome = 'UNKNOWN';
+          }
+        } catch {
+          terminationOutcome = 'UNKNOWN';
+        }
+      }
+    }
+
+    // 2. Verify final container state via inspect.
+    if (terminationOutcome !== 'UNKNOWN') {
+      try {
+        const info = await container.inspect();
+        if (info.State.Running) {
+          terminationOutcome = 'UNKNOWN';
+        }
+      } catch {
+        if (terminationOutcome === 'STOPPED') {
+          terminationOutcome = 'UNKNOWN';
+        }
+      }
+    }
+
+    // 3. Close output streams and release resources.
+    this.activeContainers.delete(executionId);
+
+    // 4. Attempt container removal (report failures separately).
     try {
       await container.remove({ force: true });
-    } catch {
-      // ignore
+    } catch (removeErr) {
+      cleanupError = String(removeErr);
     }
-    this.activeContainers.delete(executionId);
+
+    return {
+      outcome: terminationOutcome,
+      ...(cleanupError ? { error: `cleanup_failed: ${cleanupError}` } : {}),
+    };
   }
 
   /* ------------------------------------------------------------------ */

@@ -387,4 +387,214 @@ const docker = (globalThis as any).__mockDocker;
       expect(r.summary).toBeNull();
     });
   });
+
+  describe("stop() termination outcomes", () => {
+    it("returns STOPPED after graceful stop failure when forced kill succeeds and inspect confirms", async () => {
+      const container: any = {
+        id: "cid-stop-success",
+        stop: jest.fn().mockRejectedValue(new Error("stop failed")),
+        kill: jest.fn().mockResolvedValue({}),
+        inspect: jest.fn().mockResolvedValue({ State: { Running: false } }),
+        remove: jest.fn().mockResolvedValue({}),
+        exec: jest.fn(),
+        getArchive: jest.fn().mockRejectedValue(new Error("no archive")),
+      };
+      const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      docker.createContainer.mockReset().mockResolvedValue(container);
+      docker.modem.demuxStream.mockReset();
+      const ex = makeExecutor();
+      ex["activeContainers"].set("exec-stop-1", container);
+
+      const r = await ex.stop("exec-stop-1");
+
+      expect(r.outcome).toBe("STOPPED");
+      expect(container.stop).toHaveBeenCalled();
+      expect(container.kill).toHaveBeenCalled();
+      expect(container.inspect).toHaveBeenCalled();
+    });
+
+    it("returns UNKNOWN when graceful stop fails, forced kill fails, and inspect confirms still running", async () => {
+      const container: any = {
+        id: "cid-stop-fail",
+        stop: jest.fn().mockRejectedValue(new Error("stop failed")),
+        kill: jest.fn().mockRejectedValue(new Error("kill failed")),
+        inspect: jest.fn().mockResolvedValue({ State: { Running: true } }),
+        remove: jest.fn().mockResolvedValue({}),
+        exec: jest.fn(),
+        getArchive: jest.fn().mockRejectedValue(new Error("no archive")),
+      };
+      const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      docker.createContainer.mockReset().mockResolvedValue(container);
+      docker.modem.demuxStream.mockReset();
+      const ex = makeExecutor();
+      ex["activeContainers"].set("exec-stop-2", container);
+
+      const r = await ex.stop("exec-stop-2");
+
+      expect(r.outcome).toBe("UNKNOWN");
+      expect(container.stop).toHaveBeenCalled();
+      expect(container.kill).toHaveBeenCalled();
+    });
+
+    it("returns UNKNOWN when Docker inspection throws", async () => {
+      const container: any = {
+        id: "cid-stop-inspect-fail",
+        stop: jest.fn().mockResolvedValue({}),
+        kill: jest.fn().mockResolvedValue({}),
+        inspect: jest.fn().mockRejectedValue(new Error("daemon unavailable")),
+        remove: jest.fn().mockResolvedValue({}),
+        exec: jest.fn(),
+        getArchive: jest.fn().mockRejectedValue(new Error("no archive")),
+      };
+      const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      docker.createContainer.mockReset().mockResolvedValue(container);
+      docker.modem.demuxStream.mockReset();
+      const ex = makeExecutor();
+      ex["activeContainers"].set("exec-stop-4", container);
+
+      const r = await ex.stop("exec-stop-4");
+
+      expect(r.outcome).toBe("UNKNOWN");
+    });
+
+    it("returns UNKNOWN when container still running after forced kill", async () => {
+      const container: any = {
+        id: "cid-stop-running",
+        stop: jest.fn().mockRejectedValue(new Error("stop failed")),
+        kill: jest.fn().mockResolvedValue({}),
+        inspect: jest.fn().mockResolvedValue({ State: { Running: true } }),
+        remove: jest.fn().mockResolvedValue({}),
+        exec: jest.fn(),
+        getArchive: jest.fn().mockRejectedValue(new Error("no archive")),
+      };
+      const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      docker.createContainer.mockReset().mockResolvedValue(container);
+      docker.modem.demuxStream.mockReset();
+      const ex = makeExecutor();
+      ex["activeContainers"].set("exec-stop-5", container);
+
+      const r = await ex.stop("exec-stop-5");
+
+      expect(r.outcome).toBe("UNKNOWN");
+    });
+
+    it("returns ALREADY_EXITED when container is not running", async () => {
+      const container: any = {
+        id: "cid-stop-exited",
+        stop: jest.fn().mockRejectedValue(new Error("stop failed")),
+        inspect: jest.fn().mockResolvedValue({ State: { Running: false } }),
+        remove: jest.fn().mockResolvedValue({}),
+        exec: jest.fn(),
+        getArchive: jest.fn().mockRejectedValue(new Error("no archive")),
+      };
+      const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      docker.createContainer.mockReset().mockResolvedValue(container);
+      docker.modem.demuxStream.mockReset();
+      const ex = makeExecutor();
+      ex["activeContainers"].set("exec-stop-6", container);
+
+      const r = await ex.stop("exec-stop-6");
+
+      expect(r.outcome).toBe("ALREADY_EXITED");
+    });
+
+    it("reports cleanup failure separately from termination outcome", async () => {
+      const container: any = {
+        id: "cid-stop-cleanup-fail",
+        stop: jest.fn().mockResolvedValue({}),
+        inspect: jest.fn().mockResolvedValue({ State: { Running: false } }),
+        remove: jest.fn().mockRejectedValue(new Error("remove failed")),
+        exec: jest.fn(),
+        getArchive: jest.fn().mockRejectedValue(new Error("no archive")),
+      };
+      const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      docker.createContainer.mockReset().mockResolvedValue(container);
+      docker.modem.demuxStream.mockReset();
+      const ex = makeExecutor();
+      ex["activeContainers"].set("exec-stop-7", container);
+
+      const r = await ex.stop("exec-stop-7");
+
+      expect(r.outcome).toBe("STOPPED");
+      expect(r.error).toContain("cleanup_failed");
+    });
+
+    it("returns UNKNOWN when stop hangs beyond bounded timeout and kill succeeds but container still running", async () => {
+      jest.useFakeTimers();
+      try {
+        const container: any = {
+          id: "cid-stop-hang",
+          stop: jest.fn().mockImplementation(() => new Promise(() => {})), // never resolves
+          kill: jest.fn().mockResolvedValue({}),
+          inspect: jest.fn().mockResolvedValue({ State: { Running: true } }),
+          remove: jest.fn().mockResolvedValue({}),
+          exec: jest.fn(),
+          getArchive: jest.fn().mockRejectedValue(new Error("no archive")),
+        };
+        const docker = (globalThis as any).__mockDocker;
+        docker.createNetwork.mockReset().mockResolvedValue({});
+        docker.createContainer.mockReset().mockResolvedValue(container);
+        docker.modem.demuxStream.mockReset();
+        const ex = makeExecutor();
+        ex["activeContainers"].set("exec-stop-hang", container);
+
+        const stopPromise = ex.stop("exec-stop-hang");
+        jest.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const r = await stopPromise;
+
+        expect(r.outcome).toBe("UNKNOWN");
+        expect(container.stop).toHaveBeenCalled();
+        expect(container.kill).toHaveBeenCalled();
+        expect(container.inspect).toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it("returns UNKNOWN when stop hangs and kill also hangs beyond bounded timeout", async () => {
+      jest.useFakeTimers();
+      try {
+        const container: any = {
+          id: "cid-stop-hang2",
+          stop: jest.fn().mockImplementation(() => new Promise(() => {})), // never resolves
+          kill: jest.fn().mockImplementation(() => new Promise(() => {})), // never resolves
+          inspect: jest.fn().mockResolvedValue({ State: { Running: true } }),
+          remove: jest.fn().mockResolvedValue({}),
+          exec: jest.fn(),
+          getArchive: jest.fn().mockRejectedValue(new Error("no archive")),
+        };
+        const docker = (globalThis as any).__mockDocker;
+        docker.createNetwork.mockReset().mockResolvedValue({});
+        docker.createContainer.mockReset().mockResolvedValue(container);
+        docker.modem.demuxStream.mockReset();
+        const ex = makeExecutor();
+        ex["activeContainers"].set("exec-stop-hang2", container);
+
+        const stopPromise = ex.stop("exec-stop-hang2");
+        jest.advanceTimersByTime(10_000);
+        await Promise.resolve();
+        await Promise.resolve();
+        jest.advanceTimersByTime(5_000);
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const r = await stopPromise;
+
+        expect(r.outcome).toBe("UNKNOWN");
+        expect(container.stop).toHaveBeenCalled();
+        expect(container.kill).toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
 });

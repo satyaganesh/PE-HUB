@@ -1306,4 +1306,130 @@ describe('Execution queue foundation (e2e)', () => {
       expect(after!.version).toBe(before!.version + 1);
     });
   });
+
+  describe('20. Atomic terminal transition ownership (Day 29)', () => {
+    it('stale worker cannot complete after ownership change — zero rows affected, no terminal event', async () => {
+      const { uA, projA, scriptA } = await setup();
+      const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+      await queueSvc.enqueue(execution.id);
+
+      // Worker A claims the execution (STARTING)
+      await queueSvc.claimExecution('worker-a', 60000);
+
+      // Worker A reads the execution and passes pre-checks
+      const before = await prisma.execution.findUnique({ where: { id: execution.id } });
+      expect(before!.status).toBe('STARTING');
+      expect(before!.workerId).toBe('worker-a');
+      expect(before!.version).toBeDefined();
+
+      // Worker B takes ownership (simulating concurrent reassignment)
+      await prisma.execution.update({
+        where: { id: execution.id },
+        data: {
+          workerId: 'worker-b',
+          leaseExpiresAt: new Date(Date.now() + 60000),
+          version: { increment: 1 },
+        },
+      });
+
+      // Worker A attempts terminal transition with stale version/ownership
+      let threw = false;
+      try {
+        await queueSvc.completeExecution('worker-a', execution.id, 'COMPLETED');
+      } catch (err) {
+        threw = true;
+      }
+      expect(threw).toBe(true);
+
+      // Zero rows affected: execution state unchanged by Worker A
+      const after = await prisma.execution.findUnique({ where: { id: execution.id } });
+      expect(after!.status).toBe('STARTING');
+      expect(after!.workerId).toBe('worker-b');
+      expect(after!.version).toBe(before!.version + 1);
+
+      // No terminal event created by Worker A
+      const terminalEvents = await prisma.executionEvent.findMany({
+        where: { executionId: execution.id, newStatus: 'COMPLETED' },
+      });
+      expect(terminalEvents.length).toBe(0);
+
+      // Worker B can still complete successfully
+      await queueSvc.markRunning('worker-b', execution.id);
+      await queueSvc.completeExecution('worker-b', execution.id, 'COMPLETED');
+      const finalState = await prisma.execution.findUnique({ where: { id: execution.id } });
+      expect(finalState!.status).toBe('COMPLETED');
+      expect(finalState!.workerId).toBeNull();
+    }, 10000);
+
+    it('lease expiry between read and update blocks stale worker transition — zero rows affected', async () => {
+      const { uA, projA, scriptA } = await setup();
+      const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+      await queueSvc.enqueue(execution.id);
+
+      // Worker A claims with a very short lease
+      await queueSvc.claimExecution('worker-a', 100);
+
+      // Worker A reads the execution (lease still valid)
+      const before = await prisma.execution.findUnique({ where: { id: execution.id } });
+      expect(before!.status).toBe('STARTING');
+      expect(before!.workerId).toBe('worker-a');
+
+      // Wait for lease to expire (100ms lease)
+      await new Promise(resolve => setTimeout(resolve, 150));
+
+      // Worker A attempts terminal transition with expired lease
+      let threw = false;
+      try {
+        await queueSvc.completeExecution('worker-a', execution.id, 'COMPLETED');
+      } catch (err) {
+        threw = true;
+      }
+      expect(threw).toBe(true);
+
+      // Zero rows affected: no state change, no terminal event
+      const after = await prisma.execution.findUnique({ where: { id: execution.id } });
+      expect(after!.status).toBe('STARTING');
+      expect(after!.workerId).toBe('worker-a');
+
+      const terminalEvents = await prisma.executionEvent.findMany({
+        where: { executionId: execution.id, newStatus: 'COMPLETED' },
+      });
+      expect(terminalEvents.length).toBe(0);
+    }, 10000);
+
+    it('stale worker cannot markRunning after ownership change', async () => {
+      const { uA, projA, scriptA } = await setup();
+      const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+      await queueSvc.enqueue(execution.id);
+
+      // Worker A claims (STARTING)
+      await queueSvc.claimExecution('worker-a', 60000);
+
+      // Worker B takes ownership
+      await prisma.execution.update({
+        where: { id: execution.id },
+        data: {
+          workerId: 'worker-b',
+          leaseExpiresAt: new Date(Date.now() + 60000),
+          version: { increment: 1 },
+        },
+      });
+
+      // Worker A attempts markRunning with stale version/ownership
+      let threw = false;
+      try {
+        await queueSvc.markRunning('worker-a', execution.id);
+      } catch (err) {
+        threw = true;
+      }
+      expect(threw).toBe(true);
+
+      // State unchanged by Worker A
+      const after = await prisma.execution.findUnique({ where: { id: execution.id } });
+      expect(after!.status).toBe('STARTING');
+      expect(after!.workerId).toBe('worker-b');
+      // claim incremented version to 3, reassignment incremented again to 4
+      expect(after!.version).toBe(4);
+    }, 10000);
+  });
 });

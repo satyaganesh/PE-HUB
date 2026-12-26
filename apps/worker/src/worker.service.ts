@@ -7,7 +7,7 @@ import { StorageService } from '../../api/src/storage/storage.service';
 import { WorkerConfig } from './worker.config';
 import { WorkerHealth } from './worker.health';
 import { ExecutionPreparationService } from './execution/execution-preparation.service';
-import { ExecutionResult, Executor, EXECUTOR } from './execution/executor.interface';
+import { ExecutionResult, Executor, EXECUTOR, TerminationResult } from './execution/executor.interface';
 
 interface ActiveExecution {
   abortController: AbortController;
@@ -187,6 +187,8 @@ export class WorkerService {
       await p;
     };
 
+    let terminationResult: TerminationResult | undefined;
+
     try {
       // Register the lease immediately after claiming (STARTING heartbeat).
       await renewLease();
@@ -243,7 +245,61 @@ export class WorkerService {
 
         // Start the isolated k6 runtime and wait for it to finish. This is the
         // actual execution boundary: user code runs inside the container, not here.
-        const result = await this.executor.run(execution.id, runtimeSnapshot);
+        // A worker-level timeout enforces the configured executionTimeoutMs even
+        // when the k6 runtime itself does not terminate.
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        let runPromise: Promise<ExecutionResult> | undefined;
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => {
+            timedOut = true;
+            reject(new Error('execution_timeout'));
+          }, this.config.executionTimeoutMs);
+        });
+        let result: ExecutionResult;
+        try {
+          runPromise = this.executor.run(execution.id, runtimeSnapshot);
+          // Attach a catch handler so a late rejection after timeout cannot
+          // produce an unhandled promise rejection.
+          runPromise.catch(() => {});
+          result = await Promise.race([runPromise, timeoutPromise]);
+        } catch (err) {
+          if (timedOut || String(err).includes('execution_timeout')) {
+            // Terminate the container with a bounded timeout.
+            try {
+              terminationResult = await Promise.race([
+                this.executor.stop(execution.id),
+                new Promise<TerminationResult>((resolve) =>
+                  setTimeout(() => resolve({ outcome: 'UNKNOWN', error: 'stop_bounded_timeout' }), 15_000),
+                ),
+              ]);
+            } catch {
+              terminationResult = { outcome: 'UNKNOWN' as const, error: 'stop_exception' };
+            }
+            if (terminationResult.outcome === 'UNKNOWN') {
+              this.logger.error('Container termination unknown after timeout', {
+                workerId: this.config.workerId,
+                executionId: execution.id,
+                error: terminationResult.error,
+              });
+            }
+            // Wait for the original run promise to settle (bounded) so we
+            // don't leave a dangling promise.
+            if (runPromise) {
+              try {
+                await Promise.race([
+                  runPromise,
+                  new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
+                ]);
+              } catch {
+                // ignore; run promise may have rejected
+              }
+            }
+          }
+          throw err;
+        } finally {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
+        }
 
         // Stop scheduling new heartbeats, clear the interval, and await any
         // in-flight heartbeat before persisting the terminal outcome. This
@@ -263,6 +319,35 @@ export class WorkerService {
         // Do not attempt an unauthorized terminal transition.
         if (entry.abortController.signal.aborted) {
           return;
+        }
+
+        // Persist the k6 summary artifact BEFORE the terminal transition for
+        // COMPLETED executions. If artifact persistence fails, the execution
+        // is marked FAILED instead of COMPLETED (no misleading COMPLETED state
+        // when the required result artifact is unavailable).
+        if (result.outcome === 'COMPLETED' && result.summary) {
+          try {
+            await this.persistExecutionArtifact(execution.id, 'k6_summary', result.summary);
+          } catch (artifactErr) {
+            this.logger.warn('Artifact persistence failed before terminal transition; marking FAILED', {
+              workerId: this.config.workerId,
+              executionId: execution.id,
+              error: sanitizeFailureMessage(String(artifactErr)),
+            });
+            // Mark FAILED instead of COMPLETED
+            try {
+              await this.queueSvc.completeExecution(
+                this.config.workerId,
+                execution.id,
+                'FAILED',
+                'artifact_persistence_failed',
+                sanitizeFailureMessage(String(artifactErr)),
+              );
+            } catch {
+              // Lease may already be lost; nothing further to do.
+            }
+            return;
+          }
         }
 
         if (result.outcome === 'COMPLETED') {
@@ -288,10 +373,17 @@ export class WorkerService {
           });
         }
 
-        // Persist the k6 summary as an execution artifact through the existing
-        // ExecutionArtifact table (no public artifact URLs).
-        if (result.summary) {
-          await this.persistExecutionArtifact(execution.id, 'k6_summary', result.summary);
+        // Also persist artifact for FAILED executions that have a summary
+        // (best-effort, non-blocking).
+        if (result.outcome === 'FAILED' && result.summary) {
+          try {
+            await this.persistExecutionArtifact(execution.id, 'k6_summary', result.summary);
+          } catch {
+            this.logger.warn('Artifact persistence failed; execution outcome unchanged', {
+              workerId: this.config.workerId,
+              executionId: execution.id,
+            });
+          }
         }
         } catch (err) {
         // Any failure before or during runtime terminates FAILED without
@@ -324,7 +416,9 @@ export class WorkerService {
             'FAILED',
             (err as { failureCode?: string; code?: string })?.failureCode ??
               (err as { code?: string })?.code ??
-              'execution_failed',
+              (String(err).includes('execution_timeout')
+                ? (terminationResult?.outcome === 'UNKNOWN' ? 'execution_termination_unknown' : 'execution_timeout')
+                : 'execution_failed'),
             sanitizeFailureMessage(String(err)),
           );
         } catch {
