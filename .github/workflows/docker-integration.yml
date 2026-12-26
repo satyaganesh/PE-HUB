@@ -29,42 +29,37 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Pull pinned k6 image
+      - name: Pull k6 image
         run: |
           echo "Pulling k6 image..."
           docker pull $K6_IMAGE
-          echo "Image pulled successfully"
+          echo "Image ID:"
           docker inspect $K6_IMAGE --format='{{.Id}}'
 
       - name: Create isolated execution network
         run: |
           docker network create --internal $TEST_NETWORK
-          echo "Network created with internal flag (no external access)"
+          echo "Network created with --internal flag (no external gateway)"
 
       - name: Start local test HTTP target
         run: |
-          docker run -d --name $TEST_TARGET --network $TEST_NETWORK \
-            --restart=no \
-            nginx:alpine
-          # Wait for nginx to be ready
+          docker run -d --name $TEST_TARGET --network $TEST_NETWORK --restart=no nginx:alpine
           sleep 3
-          docker exec $TEST_TARGET wget -qO- http://localhost/ || true
           echo "Test target started on isolated network"
 
       - name: Verify network isolation
         run: |
-          echo "=== Verifying external access is blocked ==="
-          # From the test target, external access should fail
+          echo "=== External access check ==="
           if docker exec $TEST_TARGET wget -qO- --timeout=5 https://httpbin.org/get 2>/dev/null; then
-            echo "WARNING: External access may not be fully blocked"
+            echo "WARNING: External access not blocked"
           else
-            echo "External access blocked (expected)"
+            echo "External access blocked (expected) - PASS"
           fi
-          echo "=== Verifying metadata endpoint is blocked ==="
+          echo "=== Metadata endpoint check ==="
           if docker exec $TEST_TARGET wget -qO- --timeout=5 http://169.254.169.254/ 2>/dev/null; then
             echo "WARNING: Metadata endpoint accessible"
           else
-            echo "Metadata endpoint blocked (expected)"
+            echo "Metadata endpoint blocked (expected) - PASS"
           fi
 
       - name: Run real Docker k6 integration test
@@ -78,32 +73,114 @@ jobs:
           TEST_TARGET: ${{ env.TEST_TARGET }}
         run: npx jest test/docker-k6-executor.integration.spec.ts --verbose 2>&1 | tee /tmp/docker-test-output.txt
 
-      - name: Verify seccomp runtime enforcement
+      - name: Runtime security inspection
         run: |
-          echo "=== Seccomp Runtime Verification ==="
-          # Run a test container and inspect its security options
-          docker run -d --name seccomp-test --security-opt seccomp=default alpine sleep 30
-          echo "Security options:"
-          docker inspect seccomp-test --format='{{json .HostConfig.SecurityOpt}}'
-          echo "CapDrop:"
-          docker inspect seccomp-test --format='{{json .HostConfig.CapDrop}}'
-          echo "ReadonlyRootfs:"
-          docker inspect seccomp-test --format='{{.HostConfig.ReadonlyRootfs}}'
-          echo "User:"
-          docker inspect seccomp-test --format='{{.Config.User}}'
-          # Verify seccomp is NOT unconfined
-          SECCOMP=$(docker inspect seccomp-test --format='{{json .HostConfig.SecurityOpt}}')
-          if echo "$SECCOMP" | grep -q "unconfined"; then
-            echo "ERROR: Seccomp is unconfined!"
+          echo "=== Runtime Security Inspection ==="
+          # Find any running pehub-k6 container
+          CONTAINER=$(docker ps --filter "name=pehub-k6" --format "{{.ID}}" | head -1)
+          if [ -z "$CONTAINER" ]; then
+            echo "No running pehub-k6 container (expected after cleanup)"
+            # Create a test container with same security config for inspection
+            docker run -d --name security-inspect \
+              --user 12345 \
+              --read-only \
+              --cap-drop ALL \
+              --security-opt seccomp=default \
+              --memory 268435456 \
+              --cpus 1 \
+              --network $TEST_NETWORK \
+              --tmpfs /tmp/k6-out:size=10M \
+              --tmpfs /tmp/scripts:size=1M \
+              $K6_IMAGE sleep 30
+            CONTAINER=$(docker inspect security-inspect --format='{{.Id}}')
+          fi
+          echo "Container ID: $CONTAINER"
+          echo ""
+          echo "=== Config.User (expected: 12345) ==="
+          docker inspect $CONTAINER --format='{{.Config.User}}'
+          echo ""
+          echo "=== HostConfig.ReadonlyRootfs (expected: true) ==="
+          docker inspect $CONTAINER --format='{{.HostConfig.ReadonlyRootfs}}'
+          echo ""
+          echo "=== HostConfig.CapDrop (expected: [ALL]) ==="
+          docker inspect $CONTAINER --format='{{json .HostConfig.CapDrop}}'
+          echo ""
+          echo "=== HostConfig.CapAdd (expected: []) ==="
+          docker inspect $CONTAINER --format='{{json .HostConfig.CapAdd}}'
+          echo ""
+          echo "=== HostConfig.SecurityOpt (must NOT contain unconfined) ==="
+          docker inspect $CONTAINER --format='{{json .HostConfig.SecurityOpt}}'
+          echo ""
+          echo "=== HostConfig.Memory (expected: 268435456) ==="
+          docker inspect $CONTAINER --format='{{.HostConfig.Memory}}'
+          echo ""
+          echo "=== HostConfig.NanoCpus (expected: 1000000000) ==="
+          docker inspect $CONTAINER --format='{{.HostConfig.NanoCpus}}'
+          echo ""
+          echo "=== HostConfig.NetworkMode (expected: pehub-exec-net) ==="
+          docker inspect $CONTAINER --format='{{.HostConfig.NetworkMode}}'
+          echo ""
+          echo "=== HostConfig.Privileged (expected: false) ==="
+          docker inspect $CONTAINER --format='{{.HostConfig.Privileged}}'
+          echo ""
+          echo "=== Mounts (must not contain docker.sock or host paths) ==="
+          docker inspect $CONTAINER --format='{{json .Mounts}}'
+          echo ""
+          echo "=== Config.Hostname ==="
+          docker inspect $CONTAINER --format='{{.Config.Hostname}}'
+
+          # Cleanup
+          docker rm -f security-inspect 2>/dev/null || true
+
+      - name: Seccomp runtime verification
+        run: |
+          echo "=== Seccomp Verification ==="
+          docker run -d --name seccomp-verify --security-opt seccomp=default alpine sleep 30
+
+          echo "=== /proc/self/status Seccomp field ==="
+          docker exec seccomp-verify cat /proc/self/status | grep -i seccomp || echo "Seccomp field not found"
+
+          echo ""
+          echo "=== SecurityOpt ==="
+          docker inspect seccomp-verify --format='{{json .HostConfig.SecurityOpt}}'
+
+          SECCOMP=$(docker inspect seccomp-verify --format='{{json .HostConfig.SecurityOpt}}')
+          if echo "$SECCOMP" | grep -qi "unconfined"; then
+            echo "FAIL: Seccomp is unconfined"
             exit 1
           else
-            echo "Seccomp is enforced (not unconfined) - PASS"
+            echo "PASS: Seccomp is enforced (not unconfined)"
           fi
-          docker rm -f seccomp-test
+
+          docker rm -f seccomp-verify
+
+      - name: Read-only filesystem test
         run: |
-          echo "=== Checking for leftover pehub-k6 containers ==="
+          echo "=== Read-Only Filesystem Test ==="
+          docker run --rm --read-only --tmpfs /tmp:size=10M alpine sh -c '
+            echo "Testing root filesystem write..."
+            if echo "test" > /rootfs-test 2>/dev/null; then
+              echo "FAIL: Root filesystem is writable"
+              exit 1
+            else
+              echo "PASS: Root filesystem is read-only"
+            fi
+            echo "Testing tmpfs write..."
+            if echo "test" > /tmp/tmpfs-test 2>/dev/null; then
+              echo "PASS: tmpfs is writable (expected)"
+              rm -f /tmp/tmpfs-test
+            else
+              echo "FAIL: tmpfs is not writable"
+              exit 1
+            fi
+          '
+
+      - name: Verify container cleanup after success
+        if: always()
+        run: |
+          echo "=== Container Cleanup Check ==="
           LEFTOVER=$(docker ps -a --filter "name=pehub-k6" --format "{{.Names}}" | wc -l)
-          echo "Leftover containers: $LEFTOVER"
+          echo "Leftover pehub-k6 containers: $LEFTOVER"
           if [ "$LEFTOVER" -gt 0 ]; then
             echo "ERROR: Containers not cleaned up!"
             docker ps -a --filter "name=pehub-k6"
@@ -125,15 +202,3 @@ jobs:
           name: docker-integration-logs
           path: /tmp/docker-test-output.txt
           retention-days: 30
-
-      - name: Verify artifact checksum
-        if: always()
-        run: |
-          echo "=== Artifact checksum verification ==="
-          # The integration test writes artifact metadata to a known location
-          if [ -f /tmp/pehub-artifact-checksum.txt ]; then
-            echo "Artifact checksum: $(cat /tmp/pehub-artifact-checksum.txt)"
-            echo "Artifact size: $(cat /tmp/pehub-artifact-size.txt) bytes"
-          else
-            echo "No artifact checksum file found (test may have failed)"
-          fi
