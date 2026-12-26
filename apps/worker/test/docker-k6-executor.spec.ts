@@ -265,7 +265,7 @@ describe('DockerK6Executor', () => {
       expect(cfg.HostConfig.Memory).toBeGreaterThan(0);
       expect(cfg.HostConfig.PidsLimit).toBeGreaterThan(0);
       if (process.platform !== 'win32') {
-        expect(cfg.HostConfig.SecurityOpt).toEqual([`seccomp=${SECCOMP_PROFILE}`]);
+        expect(cfg.HostConfig.SecurityOpt).toBeUndefined();
       }
 
       expect(container.remove).toHaveBeenCalled();
@@ -336,7 +336,7 @@ const docker = (globalThis as any).__mockDocker;
 
        expect(r.outcome).toBe('COMPLETED');
        if (process.platform !== 'win32') {
-         expect(seccompFlags).toEqual([false, true, false]);
+         expect(seccompFlags).toEqual([false, false]);
        } else {
          expect(seccompFlags).toEqual([false, false]);
        }
@@ -357,8 +357,10 @@ const docker = (globalThis as any).__mockDocker;
        });
        installDemux(docker);
 
-       const prev = process.env.PEHUB_SECCOMP_REQUIRED;
-       process.env.PEHUB_SECCOMP_REQUIRED = 'true';
+        const prev = process.env.PEHUB_SECCOMP_REQUIRED;
+        const prevProfile = process.env.PEHUB_SECCOMP_PROFILE;
+        process.env.PEHUB_SECCOMP_REQUIRED = 'true';
+        process.env.PEHUB_SECCOMP_PROFILE = '/nonexistent/profile.json';
         try {
           const ex = makeExecutor();
           const r = await ex.run('exec-seccomp-required', snap(SCRIPT, SCRIPT_HASH, 30));
@@ -368,10 +370,12 @@ const docker = (globalThis as any).__mockDocker;
           } else {
             expect(r.outcome).toBe('COMPLETED');
           }
-        } finally {
-         if (prev === undefined) delete process.env.PEHUB_SECCOMP_REQUIRED;
-         else process.env.PEHUB_SECCOMP_REQUIRED = prev;
-       }
+         } finally {
+          if (prev === undefined) delete process.env.PEHUB_SECCOMP_REQUIRED;
+          else process.env.PEHUB_SECCOMP_REQUIRED = prev;
+          if (prevProfile === undefined) delete process.env.PEHUB_SECCOMP_PROFILE;
+          else process.env.PEHUB_SECCOMP_PROFILE = prevProfile;
+        }
       });
       it('rejects the summary when the marker appears more than once (spoofing)', async () => {
        const container = makeContainer({

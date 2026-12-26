@@ -116,7 +116,7 @@ export function seccompRequired(): boolean {
  * (blocks dangerous syscalls). Explicitly declared so the choice is visible
  * and auditable rather than implicit.
  */
-export const SECCOMP_PROFILE = 'default';
+export const SECCOMP_PROFILE = process.env.PEHUB_SECCOMP_PROFILE || 'default';
 
 /**
  * Read-only rootfs is mandatory. A tmpfs is provided only at RUNTIME_OUTPUT_DIR
