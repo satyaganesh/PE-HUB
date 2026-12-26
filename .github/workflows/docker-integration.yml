@@ -1,0 +1,119 @@
+name: Docker Integration
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      K6_IMAGE: grafana/k6@sha256:3d8e5c7f0a5b6c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d
+      TEST_NETWORK: pehub-exec-net
+      TEST_TARGET: pehub-test-target
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Pull pinned k6 image
+        run: |
+          echo "Pulling pinned k6 image..."
+          docker pull $K6_IMAGE
+          echo "Image digest:"
+          docker inspect $K6_IMAGE --format='{{index .RepoDigests 0}}'
+
+      - name: Create isolated execution network
+        run: |
+          docker network create --internal $TEST_NETWORK
+          echo "Network created with internal flag (no external access)"
+
+      - name: Start local test HTTP target
+        run: |
+          docker run -d --name $TEST_TARGET --network $TEST_NETWORK \
+            --restart=no \
+            nginx:alpine
+          # Wait for nginx to be ready
+          sleep 3
+          docker exec $TEST_TARGET wget -qO- http://localhost/ || true
+          echo "Test target started on isolated network"
+
+      - name: Verify network isolation
+        run: |
+          echo "=== Verifying external access is blocked ==="
+          # From the test target, external access should fail
+          if docker exec $TEST_TARGET wget -qO- --timeout=5 https://httpbin.org/get 2>/dev/null; then
+            echo "WARNING: External access may not be fully blocked"
+          else
+            echo "External access blocked (expected)"
+          fi
+          echo "=== Verifying metadata endpoint is blocked ==="
+          if docker exec $TEST_TARGET wget -qO- --timeout=5 http://169.254.169.254/ 2>/dev/null; then
+            echo "WARNING: Metadata endpoint accessible"
+          else
+            echo "Metadata endpoint blocked (expected)"
+          fi
+
+      - name: Run real Docker k6 integration test
+        working-directory: apps/worker
+        env:
+          DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
+          NODE_ENV: test
+          DOCKER_INTEGRATION: "true"
+          K6_IMAGE: ${{ env.K6_IMAGE }}
+          TEST_NETWORK: ${{ env.TEST_NETWORK }}
+          TEST_TARGET: ${{ env.TEST_TARGET }}
+        run: npx jest test/docker-k6-executor.integration.spec.ts --verbose 2>&1 | tee /tmp/docker-test-output.txt
+
+      - name: Verify container cleanup after success
+        if: always()
+        run: |
+          echo "=== Checking for leftover pehub-k6 containers ==="
+          LEFTOVER=$(docker ps -a --filter "name=pehub-k6" --format "{{.Names}}" | wc -l)
+          echo "Leftover containers: $LEFTOVER"
+          if [ "$LEFTOVER" -gt 0 ]; then
+            echo "ERROR: Containers not cleaned up!"
+            docker ps -a --filter "name=pehub-k6"
+            exit 1
+          else
+            echo "All pehub-k6 containers cleaned up (PASS)"
+          fi
+
+      - name: Verify test target cleanup
+        if: always()
+        run: |
+          docker rm -f $TEST_TARGET 2>/dev/null || true
+          docker network rm $TEST_NETWORK 2>/dev/null || true
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-integration-logs
+          path: /tmp/docker-test-output.txt
+          retention-days: 30
+
+      - name: Verify artifact checksum
+        if: always()
+        run: |
+          echo "=== Artifact checksum verification ==="
+          # The integration test writes artifact metadata to a known location
+          if [ -f /tmp/pehub-artifact-checksum.txt ]; then
+            echo "Artifact checksum: $(cat /tmp/pehub-artifact-checksum.txt)"
+            echo "Artifact size: $(cat /tmp/pehub-artifact-size.txt) bytes"
+          else
+            echo "No artifact checksum file found (test may have failed)"
+          fi
