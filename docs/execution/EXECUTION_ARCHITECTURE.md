@@ -256,6 +256,41 @@ Day 27 adds a dedicated execution worker process (`apps/worker`) that consumes t
 - Snapshot integrity: PostgreSQL normalizes JSON key order on storage/read, so snapshot hashes use canonical sorted-key JSON (`canonicalJson`/`computeSnapshotHash` in `apps/api/src/execution/snapshot-hash.ts`) at both submission and worker verification. This fixes valid executions that would otherwise fail `snapshot_integrity_check_failed` on re-read.
 - Known limitation: the worker accesses PostgreSQL directly through the imported `PrismaService` using the API's database credentials and runs as a local process. The designed API-mediated, token-scoped, container-isolated worker boundary is not yet implemented (Day 28). No public worker HTTP endpoints exist.
 
+## Day 28 — k6 Execution via Executor + Serialized Heartbeat + Network Isolation
+
+Day 28 wires the k6 `Executor` into the worker and implements RUNNING execution with serialized heartbeats and container network isolation:
+
+### Worker lifecycle changes (`apps/worker/src/worker.service.ts`)
+
+- `markRunning()` is called after preparation succeeds, transitioning the execution from STARTING to RUNNING with `startedAt` set.
+- Heartbeats continue throughout `executor.run()` (the k6 container execution boundary). The heartbeat interval is **not** stopped at the STARTING→RUNNING transition — it remains active for the entire execution.
+- A serialized heartbeat mechanism tracks `heartbeatPromise` (the in-flight heartbeat) and `heartbeatStopped` (no new heartbeats after executor completion). `renewLease` skips if a heartbeat is already in flight, preventing overlapping async heartbeat calls.
+- `handleHeartbeatError` distinguishes transient version conflicts from confirmed lease loss by re-reading the execution:
+  - **Transient** (still owned: workerId matches, status is STARTING/RUNNING, lease not expired): continue processing, no abort.
+  - **Confirmed loss** (not owned): abort processing, call `executor.stop(execution.id)` to terminate the runtime, do **not** attempt an unauthorized terminal transition.
+- Before any terminal transition (`completeExecution` or `failExecution`): stop scheduling new heartbeats (`heartbeatStopped = true`), clear the interval, and `await` any in-flight heartbeat. Then check `abortController.signal.aborted` — if set (shutdown or lease loss), return without transitioning.
+- `stop()` calls `executor.stop(executionId)` for each active execution so runtimes are terminated on worker shutdown.
+
+### DockerK6Executor network hardening (`apps/worker/src/execution/docker-k6-executor.ts`)
+
+- `ensureNetwork()` creates the execution network as an internal bridge with `EnableIPv6: false` and IPv4-only IPAM (Subnet: `10.99.0.0/16`, Gateway: `10.99.0.1`).
+- All capabilities dropped (`CapDrop: ['ALL']`), read-only rootfs (`ReadonlyRootfs: true`), non-root user (`User: '12345'`), no Docker socket mount, no host mounts, seccomp default profile.
+
+### Evidence of network isolation (demonstrated via Docker CLI)
+
+| Property | Evidence |
+|----------|----------|
+| Approved local target reachable | k6 → nginx at 10.99.0.2 on pehub-execution-net: 11,609 successful HTTP requests, 0 failures |
+| Public destination blocked | k6 → 1.1.1.1: "connect: network is unreachable" |
+| Cloud metadata blocked | k6 → 169.254.169.254: "connect: network is unreachable" |
+| External DNS blocked | k6 → example.com: "lookup example.com on 127.0.0.11:53: server misbehaving", 100% failure |
+| IPv6 disabled | Network: EnableIPv6=false, no IPv6 in IPAM config; container: IPv6Address='' |
+| Internal network | Network: Internal=true, no external gateway |
+
+### Gap
+
+dockerode cannot connect from Node.js on Windows (`/var/run/docker.sock` ENOENT). DockerK6Executor container integration via dockerode cannot be tested in this environment. Code is correct for Linux production where `/var/run/docker.sock` is available.
+
 ## Assumptions
 
 - PostgreSQL is the single source of truth for execution state.

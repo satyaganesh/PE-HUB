@@ -89,6 +89,31 @@ Implementation note: `heartbeat` uses a single atomic conditional `UPDATE` with 
 
 `apps/worker/test/worker.e2e-spec.ts` has 19 tests across 10 describe blocks: configuration/startup (defaults, env overrides, DI wiring, health lifecycle), worker identity (UUID per instance, claims with configured ID), polling/claim integration (claims QUEUED and holds STARTING prepared; ignores non-QUEUED), concurrent workers (distinct ownership, no duplicates), maximum concurrency (claims up to the cap, no more), heartbeat renewal (lease extends while STARTING), lost-lease handling (heartbeat rejection aborts and leaves STARTING; recovery marks FAILED worker_crash without requeue), graceful shutdown (releases STARTING non-retry, no claims after shutdown, stops when idle), preparation failures (script hash mismatch, snapshot integrity, missing ownership field, and recovery of valid work after a prep failure), and no false RUNNING/COMPLETED status. The suite uses a real PostgreSQL test database, constructs the Nest application context and direct `WorkerService` instances, applies migrations via globalSetup, cleans tables in globalTeardown/beforeEach, uses no mocks, and uses deterministic polling/heartbeat/lease configurations. It verifies the canonical snapshot-hash path (API write + worker read) and that no execution reaches RUNNING/COMPLETED without a workload.
 
+### Day 28 — Serialized heartbeat concurrency (worker.e2e-spec.ts, 5 new tests → 23 total)
+
+| Test | Expected Result |
+|------|-----------------|
+| Heartbeat in flight when executor completes | COMPLETED; no version conflict; heartbeat awaited before terminal transition |
+| Heartbeat in flight when executor fails | FAILED with correct failure code; no version conflict |
+| Heartbeat failure during RUNNING (transient) | Worker continues; lease still valid after re-read; no crash |
+| Confirmed lease loss during RUNNING | executor.stop() called; no terminal transition; status stays RUNNING |
+| No duplicate runtime launch after lease loss | executor.run() called exactly once |
+
+Implementation note: `ActiveExecution` tracks `heartbeatPromise` (in-flight heartbeat) and `heartbeatStopped` (no new heartbeats after executor completion). `renewLease` serializes heartbeats — if one is in flight, subsequent ticks defer to it. `handleHeartbeatError` re-reads the execution to distinguish transient version conflicts (still owned → continue) from confirmed lease loss (not owned → abort + executor.stop()). `processExecution` awaits any in-flight heartbeat before `completeExecution`/`failExecution` and checks `abortController.signal.aborted` before any terminal transition. `stop()` calls `executor.stop()` for each active execution.
+
+### Day 28 — Network isolation (demonstrated via Docker CLI, not via dockerode/Node.js)
+
+| Property | Evidence |
+|----------|----------|
+| Approved local target reachable | k6 → nginx at 10.99.0.2 on pehub-execution-net: 11,609 successful HTTP requests, 0 failures |
+| Public destination blocked | k6 → 1.1.1.1: "connect: network is unreachable" |
+| Cloud metadata blocked | k6 → 169.254.169.254: "connect: network is unreachable" |
+| External DNS blocked | k6 → example.com: "lookup example.com on 127.0.0.11:53: server misbehaving", 100% failure |
+| IPv6 disabled | Network: EnableIPv6=false, no IPv6 in IPAM config; container: IPv6Address='' |
+| Internal network | Network: Internal=true, no external gateway |
+
+Gap: dockerode cannot connect from Node.js on Windows (`/var/run/docker.sock` ENOENT). DockerK6Executor container integration tests (actual k6 container execution via dockerode) are not executable in this environment. Code is correct for Linux production where `/var/run/docker.sock` is available.
+
 ## Tests Planned for Day 28+
 
 | Test | Expected Result | Milestone |

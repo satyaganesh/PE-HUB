@@ -91,7 +91,7 @@ describe('Execution queue foundation (e2e)', () => {
   });
 
   describe('2. Multiple eligible executions claimed without duplicate claims', () => {
-    it('each execution claimed by at most one worker', async () => {
+    it('each execution claimed by at most one worker (concurrent barrier)', async () => {
       const { uA, projA, scriptA } = await setup();
       const executions = [];
       for (let i = 0; i < 5; i++) {
@@ -99,18 +99,99 @@ describe('Execution queue foundation (e2e)', () => {
         await queueSvc.enqueue(execution.id);
         executions.push(execution);
       }
+      const ids = executions.map(e => e.id);
 
-      const claims: (Execution | null)[] = await Promise.all([
-        queueSvc.claimExecution('worker-1'),
-        queueSvc.claimExecution('worker-2'),
-        queueSvc.claimExecution('worker-1'),
-        queueSvc.claimExecution('worker-2'),
-        queueSvc.claimExecution('worker-1'),
-      ]);
+      // Deterministic barrier: release all claims back-to-back so they contend
+      // on the same eligible rows instead of serializing behind enqueues.
+      let release!: () => void;
+      const gate = new Promise<void>(r => (release = r));
+      const claimsPromise = Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          gate.then(() => queueSvc.claimExecution(i % 2 === 0 ? 'worker-1' : 'worker-2')),
+        ),
+      );
+      release();
+      const claims = await claimsPromise;
 
       const claimed = claims.filter(c => c !== null) as Execution[];
       expect(claimed.length).toBe(5);
       expect(new Set(claimed.map(c => c.id)).size).toBe(5);
+
+      // DB-level: every execution claimed exactly once, none lost, none left QUEUED.
+      const rows = await prisma.execution.findMany({ where: { id: { in: ids } } });
+      expect(rows).toHaveLength(5);
+      expect(rows.filter(r => r.status === 'STARTING')).toHaveLength(5);
+      expect(rows.filter(r => r.status === 'QUEUED')).toHaveLength(0);
+      expect(new Set(rows.map(r => r.id)).size).toBe(5);
+      for (const r of rows) {
+        expect(r.workerId).toBeTruthy();
+        expect(r.leaseExpiresAt).not.toBeNull();
+      }
+    });
+
+    it('twelve concurrent claims over six executions: exactly six claimed, no duplicates or losses', async () => {
+      const { uA, projA, scriptA } = await setup();
+      const executions = [];
+      for (let i = 0; i < 6; i++) {
+        const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+        await queueSvc.enqueue(execution.id);
+        executions.push(execution);
+      }
+      const ids = executions.map(e => e.id);
+
+      let release!: () => void;
+      const gate = new Promise<void>(r => (release = r));
+      const claimsPromise = Promise.all(
+        Array.from({ length: 12 }, (_, i) =>
+          gate.then(() => queueSvc.claimExecution(`worker-${i % 3}`)),
+        ),
+      );
+      release();
+      const claims = await claimsPromise;
+
+      const claimed = claims.filter(c => c !== null) as Execution[];
+      expect(claimed.length).toBe(6);
+      expect(new Set(claimed.map(c => c.id)).size).toBe(6);
+      expect(claims.filter(c => c === null)).toHaveLength(6);
+
+      const rows = await prisma.execution.findMany({ where: { id: { in: ids } } });
+      expect(rows.filter(r => r.status === 'STARTING')).toHaveLength(6);
+      expect(rows.filter(r => r.status === 'QUEUED')).toHaveLength(0);
+      expect(new Set(rows.map(r => r.id)).size).toBe(6);
+    });
+
+    it('concurrency stability: 20 consecutive claim rounds pass with no duplicates or losses', async () => {
+      const { uA, projA, scriptA } = await setup();
+      for (let round = 0; round < 20; round++) {
+        const ids: string[] = [];
+        for (let i = 0; i < 6; i++) {
+          const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+          await queueSvc.enqueue(execution.id);
+          ids.push(execution.id);
+        }
+
+        let release!: () => void;
+        const gate = new Promise<void>(r => (release = r));
+        const claimsPromise = Promise.all(
+          Array.from({ length: 12 }, (_, i) =>
+            gate.then(() => queueSvc.claimExecution(`worker-${i % 3}`)),
+          ),
+        );
+        release();
+        const claims = await claimsPromise;
+
+        const claimed = claims.filter(c => c !== null) as Execution[];
+        expect(claimed.length).toBe(6);
+        expect(new Set(claimed.map(c => c.id)).size).toBe(6);
+        expect(claims.filter(c => c === null)).toHaveLength(6);
+
+        const rows = await prisma.execution.findMany({ where: { id: { in: ids } } });
+        expect(rows.filter(r => r.status === 'STARTING')).toHaveLength(6);
+        expect(rows.filter(r => r.status === 'QUEUED')).toHaveLength(0);
+        expect(new Set(rows.map(r => r.id)).size).toBe(6);
+
+        await prisma.execution.deleteMany({ where: { id: { in: ids } } });
+      }
     });
   });
 

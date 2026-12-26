@@ -25,4 +25,18 @@ export class ExecutionController {
   async get(@Request() req: any, @Param('id') id: string) {
     return this.svc.getExecution(req.user.sub, id);
   }
+
+  @Get(':id/artifacts/:artifactType')
+  async getArtifact(
+    @Request() req: any,
+    @Param('id') id: string,
+    @Param('artifactType') artifactType: string,
+    @Res() res: any,
+  ) {
+    const artifact = await this.svc.getArtifact(req.user.sub, id, artifactType);
+    res.set('Content-Type', artifact.contentType);
+    res.set('Content-Length', String(artifact.size));
+    res.set('X-Artifact-Checksum', artifact.checksum);
+    res.send(artifact.buffer);
+  }
 }

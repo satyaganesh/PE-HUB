@@ -1,14 +1,19 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Inject, Logger, ConflictException, ForbiddenException } from '@nestjs/common';
 import { Execution } from '@prisma/client';
+import { createHash } from 'crypto';
 import { QueueService } from '../../api/src/execution/queue.service';
 import { PrismaService } from '../../api/src/prisma/prisma.service';
+import { StorageService } from '../../api/src/storage/storage.service';
 import { WorkerConfig } from './worker.config';
 import { WorkerHealth } from './worker.health';
 import { ExecutionPreparationService } from './execution/execution-preparation.service';
+import { ExecutionResult, Executor, EXECUTOR } from './execution/executor.interface';
 
 interface ActiveExecution {
   abortController: AbortController;
   heartbeatInterval: NodeJS.Timeout | null;
+  heartbeatPromise: Promise<void> | null;
+  heartbeatStopped: boolean;
 }
 
 @Injectable()
@@ -20,9 +25,11 @@ export class WorkerService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly queueSvc: QueueService,
+    private readonly storage: StorageService,
     private readonly config: WorkerConfig,
     private readonly health: WorkerHealth,
     private readonly preparation: ExecutionPreparationService,
+    @Inject(EXECUTOR) private readonly executor: Executor,
   ) {}
 
   async start(): Promise<void> {
@@ -58,6 +65,17 @@ export class WorkerService {
     // Stop heartbeats first so no further lease renewals are sent.
     for (const { abortController } of this.activeExecutions.values()) {
       abortController.abort();
+    }
+
+    // Terminate active runtimes so they do not keep generating traffic after
+    // shutdown. Outcomes are left to stale-lease recovery (no unauthorized
+    // terminal transition is attempted here).
+    for (const executionId of executionIds) {
+      try {
+        await this.executor.stop(executionId);
+      } catch {
+        // best effort; runtime may already be gone
+      }
     }
 
     // Relinquish owned executions without abandoning them.
@@ -132,6 +150,8 @@ export class WorkerService {
     const entry: ActiveExecution = {
       abortController: new AbortController(),
       heartbeatInterval: null,
+      heartbeatPromise: null,
+      heartbeatStopped: false,
     };
     this.activeExecutions.set(execution.id, entry);
     this.health.setActiveExecutionCount(this.activeExecutions.size);
@@ -145,22 +165,26 @@ export class WorkerService {
   ): Promise<void> {
     const renewLease = async (): Promise<void> => {
       if (entry.abortController.signal.aborted) return;
-      try {
-        await this.queueSvc.heartbeat(
-          this.config.workerId,
-          execution.id,
-          this.config.leaseDurationMs,
-        );
-      } catch (err) {
-        // Heartbeat rejected: lease lost, worker mismatch, or terminal state.
-        // We no longer own this execution; stop processing it without mutating
-        // its state further.
-        this.logger.warn('Heartbeat rejected, relinquishing execution', {
-          workerId: this.config.workerId,
-          executionId: execution.id,
-        });
-        entry.abortController.abort();
-      }
+      if (entry.heartbeatStopped) return;
+      // Serialize heartbeats: if one is already in flight, this tick defers
+      // to it so overlapping asynchronous heartbeat requests never occur.
+      if (entry.heartbeatPromise) return;
+
+      const p = (async (): Promise<void> => {
+        try {
+          await this.queueSvc.heartbeat(
+            this.config.workerId,
+            execution.id,
+            this.config.leaseDurationMs,
+          );
+        } catch (err) {
+          await this.handleHeartbeatError(err, entry, execution);
+        } finally {
+          entry.heartbeatPromise = null;
+        }
+      })();
+      entry.heartbeatPromise = p;
+      await p;
     };
 
     try {
@@ -185,35 +209,114 @@ export class WorkerService {
           executionId: execution.id,
         });
 
-        // Day 27: no k6 runtime is integrated, so the worker does NOT transition
-        // to RUNNING. RUNNING implies an actively executing workload; none has
-        // executed yet. The execution stays in STARTING with a live heartbeat,
-        // prepared and ready for the k6 runtime that Day 28 wires in via the
-        // Executor interface. When Day 28 starts executing, it will call
-        // markRunning() and heartbeat RUNNING; the same QueueService.heartbeat
-        // path serves both states.
-        this.logger.log('Execution prepared (awaiting k6 runtime, Day 28)', {
-          workerId: this.config.workerId,
-          executionId: execution.id,
+        // Fetch the script content (not stored in the snapshot) and verify its
+        // hash against the execution record before handing it to the runtime.
+        const script = await this.prisma.testScript.findUnique({
+          where: { id: execution.scriptId },
+          select: { content: true },
         });
+        if (!script) {
+          throw new Error('missing_script: TestScript not found');
+        }
+        const contentHash = createHash('sha256').update(script.content).digest('hex');
+        if (contentHash !== execution.scriptContentHash) {
+          throw new Error('script_content_hash_mismatch: script content hash does not match execution record');
+        }
 
-        // Hold the STARTING lease until the worker is shut down (abort). No RUNNING
-        // or COMPLETED transition occurs without an actual workload executing.
-        await new Promise<void>((resolve) => {
-          entry.abortController.signal.addEventListener(
-            'abort',
-            () => resolve(),
-            { once: true },
+        // Build the transient runtime snapshot: the stored snapshot carries only
+        // the content hash; the executor needs the actual script content via stdin.
+        const runtimeSnapshot = {
+          ...(execution.snapshot as Record<string, unknown>),
+          script: {
+            ...((execution.snapshot as Record<string, unknown>).script as Record<string, unknown>),
+            content: script.content,
+          },
+        };
+
+        // Transition STARTING -> RUNNING only once the runtime is about to start.
+        // Heartbeat may bump the version concurrently; retry on conflict. If the
+        // execution is no longer ours, release it and do not run.
+        const running = await this.markRunningWithRetry(execution.id);
+        if (!running) {
+          return;
+        }
+
+        // Start the isolated k6 runtime and wait for it to finish. This is the
+        // actual execution boundary: user code runs inside the container, not here.
+        const result = await this.executor.run(execution.id, runtimeSnapshot);
+
+        // Stop scheduling new heartbeats, clear the interval, and await any
+        // in-flight heartbeat before persisting the terminal outcome. This
+        // prevents a concurrent heartbeat from bumping the version and causing
+        // a spurious version conflict on the terminal transition.
+        entry.heartbeatStopped = true;
+        if (entry.heartbeatInterval) {
+          clearInterval(entry.heartbeatInterval);
+          entry.heartbeatInterval = null;
+        }
+        if (entry.heartbeatPromise) {
+          await entry.heartbeatPromise;
+        }
+
+        // If the worker is shutting down or the lease was lost during
+        // execution, the runtime was already terminated via executor.stop().
+        // Do not attempt an unauthorized terminal transition.
+        if (entry.abortController.signal.aborted) {
+          return;
+        }
+
+        if (result.outcome === 'COMPLETED') {
+          await this.queueSvc.completeExecution(this.config.workerId, execution.id, 'COMPLETED');
+          this.logger.log('Execution completed', {
+            workerId: this.config.workerId,
+            executionId: execution.id,
+            exitCode: result.exitCode,
+          });
+        } else {
+          await this.queueSvc.completeExecution(
+            this.config.workerId,
+            execution.id,
+            'FAILED',
+            result.failureCode ?? 'k6_failed',
+            result.failureMessage,
           );
-        });
-      } catch (err) {
-        // Preparation failed — terminate as FAILED without requeuing. No workload
-        // has executed, so this is not a script failure.
-        this.logger.warn('Execution preparation failed', {
+          this.logger.warn('Execution failed', {
+            workerId: this.config.workerId,
+            executionId: execution.id,
+            exitCode: result.exitCode,
+            error: sanitizeFailureMessage(result.failureMessage ?? ''),
+          });
+        }
+
+        // Persist the k6 summary as an execution artifact through the existing
+        // ExecutionArtifact table (no public artifact URLs).
+        if (result.summary) {
+          await this.persistExecutionArtifact(execution.id, 'k6_summary', result.summary);
+        }
+        } catch (err) {
+        // Any failure before or during runtime terminates FAILED without
+        // requeuing. A runtime startup failure is not reported as success.
+        this.logger.warn('Execution failed before or during runtime', {
           workerId: this.config.workerId,
           executionId: execution.id,
           error: sanitizeFailureMessage(String(err)),
         });
+        // Stop heartbeats before the terminal FAILED write.
+        entry.heartbeatStopped = true;
+        if (entry.heartbeatInterval) {
+          clearInterval(entry.heartbeatInterval);
+          entry.heartbeatInterval = null;
+        }
+        if (entry.heartbeatPromise) {
+          await entry.heartbeatPromise;
+        }
+
+        // If the worker is shutting down or the lease was lost during
+        // execution, do not attempt an unauthorized terminal transition.
+        if (entry.abortController.signal.aborted) {
+          return;
+        }
+
         try {
           await this.queueSvc.completeExecution(
             this.config.workerId,
@@ -221,7 +324,7 @@ export class WorkerService {
             'FAILED',
             (err as { failureCode?: string; code?: string })?.failureCode ??
               (err as { code?: string })?.code ??
-              'preparation_failed',
+              'execution_failed',
             sanitizeFailureMessage(String(err)),
           );
         } catch {
@@ -232,6 +335,151 @@ export class WorkerService {
       if (entry.heartbeatInterval) clearInterval(entry.heartbeatInterval);
       this.activeExecutions.delete(execution.id);
       this.health.setActiveExecutionCount(this.activeExecutions.size);
+    }
+  }
+
+  /**
+   * Handle a heartbeat failure. Distinguishes transient database errors from
+   * confirmed lease loss by re-reading the execution to check whether this
+   * worker still owns it. On confirmed lease loss (or an uncertain error that
+   * cannot be ruled out), stops scheduling heartbeats, aborts processing, and
+   * requests runtime termination. Does NOT attempt an unauthorized terminal
+   * transition — the outcome is unknown and must be resolved by stale-lease
+   * recovery.
+   */
+  private async handleHeartbeatError(
+    err: unknown,
+    entry: ActiveExecution,
+    execution: Execution,
+  ): Promise<void> {
+    const isForbidden =
+      err instanceof ForbiddenException ||
+      String(err).includes('Heartbeat rejected');
+
+    let stillOwned = false;
+    if (isForbidden) {
+      // Re-read to determine whether we still own the execution despite the
+      // heartbeat failure. A version conflict from a concurrent heartbeat is
+      // transient; an expired lease, wrong worker, or terminal status is
+      // confirmed loss.
+      try {
+        const exec = await this.prisma.execution.findUnique({ where: { id: execution.id } });
+        stillOwned = !!exec &&
+          exec.workerId === this.config.workerId &&
+          (exec.status === 'STARTING' || exec.status === 'RUNNING') &&
+          exec.leaseExpiresAt! > new Date();
+      } catch {
+        // Cannot re-read: uncertain. Treat as not owned to be safe.
+        stillOwned = false;
+      }
+    }
+
+    if (stillOwned) {
+      // Transient: lease still valid (likely a version bump from an earlier
+      // heartbeat). Continue processing without aborting.
+      this.logger.warn('Heartbeat transient conflict, lease still valid', {
+        workerId: this.config.workerId,
+        executionId: execution.id,
+      });
+      return;
+    }
+
+    // Confirmed lease loss or uncertain heartbeat error: stop scheduling
+    // heartbeats, abort processing, and request runtime termination. Do not
+    // attempt a terminal transition — the outcome is unknown.
+    entry.heartbeatStopped = true;
+    entry.abortController.abort();
+    this.logger.warn('Heartbeat confirmed lease loss, terminating runtime', {
+      workerId: this.config.workerId,
+      executionId: execution.id,
+    });
+    try {
+      await this.executor.stop(execution.id);
+    } catch {
+      // best effort; runtime may already be gone
+    }
+  }
+
+  /**
+   * Transition STARTING -> RUNNING, retrying on optimistic version conflicts
+   * caused by concurrent heartbeat updates. Returns false (and releases the
+   * execution) if it is no longer owned by this worker in STARTING state, so
+   * the caller does not launch a runtime for an execution it no longer owns.
+   */
+  private async markRunningWithRetry(executionId: string): Promise<boolean> {
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.queueSvc.markRunning(this.config.workerId, executionId);
+        return true;
+      } catch (err) {
+        lastErr = err;
+        const isConflict =
+          err instanceof ConflictException ||
+          (err as { code?: string }).code === 'P2025' ||
+          String(err).includes('Transition not allowed') ||
+          String(err).includes('Version conflict');
+        if (!isConflict) {
+          throw err;
+        }
+        // Re-read to confirm we still own a STARTING execution before retrying.
+        const exec = await this.prisma.execution.findUnique({ where: { id: executionId } });
+        if (!exec || exec.status !== 'STARTING' || exec.workerId !== this.config.workerId) {
+          await this.releaseQuietly(executionId);
+          return false;
+        }
+        await this.sleep(50);
+      }
+    }
+    throw lastErr;
+  }
+
+  private async persistExecutionArtifact(
+    executionId: string,
+    artifactType: string,
+    content: unknown,
+  ): Promise<void> {
+    const summaryStr = typeof content === 'string' ? content : JSON.stringify(content);
+    const buf = Buffer.from(summaryStr, 'utf8');
+
+    // Persist the content bytes FIRST. Only after the bytes are durably stored
+    // do we create the ExecutionArtifact metadata record. Never return a
+    // successful artifact record when its content was not persisted.
+    let storageKey: string;
+    try {
+      const { storageKey: key, size, checksum } = await this.storage.saveArtifact(buf, 'application/json');
+      storageKey = key;
+      // Validate the persisted bytes round-trip correctly before committing metadata.
+      const verify = await this.storage.getArtifact(key);
+      if (verify.checksum !== checksum || verify.size !== buf.length) {
+        // Content corruption detected: remove the orphan and abort without metadata.
+        await this.storage.deleteArtifact(key).catch(() => {});
+        throw new Error('artifact_persistence_checksum_mismatch: persisted bytes failed round-trip verification');
+      }
+    } catch (err) {
+      // Storage-write failure: no metadata is created. Surface the error so the
+      // execution is marked FAILED rather than appearing to have an artifact.
+      throw err;
+    }
+
+    try {
+      await this.prisma.executionArtifact.create({
+        data: {
+          executionId,
+          artifactType,
+          storageReference: storageKey,
+          contentType: 'application/json',
+          size: buf.length,
+          checksum: createHash('sha256').update(summaryStr).digest('hex'),
+        },
+      });
+    } catch (err) {
+      // Metadata-write failure after storage succeeded: remove the orphaned
+      // content so it cannot be retrieved without a metadata record, then
+      // propagate so the execution is marked FAILED (no successful artifact
+      // record without persisted content).
+      await this.storage.deleteArtifact(storageKey).catch(() => {});
+      throw err;
     }
   }
 

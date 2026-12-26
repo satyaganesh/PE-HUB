@@ -2,6 +2,13 @@ export interface ExecutionResult {
   readonly outcome: 'COMPLETED' | 'FAILED';
   readonly failureCode?: string;
   readonly failureMessage?: string;
+  readonly exitCode?: number | null;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly summary?: unknown;
+  readonly containerId?: string;
+  readonly startedAt?: Date;
+  readonly finishedAt?: Date;
   readonly artifacts?: Array<{
     readonly artifactType: string;
     readonly storageReference: string;
@@ -34,3 +41,11 @@ export interface Executor {
 }
 
 export const K6_EXECUTOR_TYPE = 'k6';
+
+/**
+ * NestJS injection token for the Executor abstraction. Interfaces are erased at
+ * runtime, so a Symbol is used so the WorkerModule can bind a concrete
+ * executor (DockerK6Executor in production, a mock in tests) to the
+ * WorkerService's Executor dependency.
+ */
+export const EXECUTOR = Symbol('Executor');

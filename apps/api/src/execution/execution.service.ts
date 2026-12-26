@@ -1,6 +1,7 @@
-import { Injectable, NotFoundException, ConflictException } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantAuthorizationService } from '../tenant/tenant-authorization.service';
+import { StorageService } from '../storage/storage.service';
 import { createHash } from 'crypto';
 import { ExecutionCreateDto } from './execution.dto';
 import { computeSnapshotHash } from './snapshot-hash';
@@ -17,7 +18,11 @@ function sanitizeFailureMessage(message: string): string {
 
 @Injectable()
 export class ExecutionService {
-  constructor(private prisma: PrismaService, private tenant: TenantAuthorizationService) {}
+  constructor(
+    private prisma: PrismaService,
+    private tenant: TenantAuthorizationService,
+    private storage: StorageService,
+  ) {}
 
   async createExecution(userId: string, dto: ExecutionCreateDto) {
     const { project, organization } = await this.tenant.authorizeProject(userId, dto.projectId);
@@ -208,5 +213,54 @@ export class ExecutionService {
     await this.tenant.authorizeProject(userId, execution.projectId);
 
     return execution;
+  }
+
+  /**
+   * Authorized retrieval of an execution artifact's persisted content. Verifies
+   * tenant ownership, reads the stored bytes, and verifies the SHA-256 checksum
+   * matches the recorded value before returning. Never returns content whose
+   * checksum does not match.
+   */
+  async getArtifact(userId: string, executionId: string, artifactType: string) {
+    const execution = await this.prisma.execution.findUnique({ where: { id: executionId } });
+    if (!execution) throw new NotFoundException('Artifact not found');
+
+    // Tenant ownership verification: the requesting user must be a member of
+    // the organization that owns the execution's project. Fail with NotFound
+    // (not Forbidden) so cross-tenant callers cannot distinguish a missing
+    // artifact from an unauthorized one (no existence leak).
+    try {
+      await this.tenant.authorizeProject(userId, execution.projectId);
+    } catch {
+      throw new NotFoundException('Artifact not found');
+    }
+
+    const artifact = await this.prisma.executionArtifact.findFirst({
+      where: { executionId, artifactType },
+    });
+    if (!artifact) throw new NotFoundException('Artifact not found');
+
+    let stored: { buffer: Buffer; checksum: string; size: number };
+    try {
+      const result = await this.storage.getArtifact(artifact.storageReference);
+      stored = { buffer: result.buffer, checksum: result.checksum, size: result.size };
+    } catch {
+      throw new NotFoundException('Artifact content not found');
+    }
+
+    // Verify retrieved bytes against the stored checksum.
+    if (stored.checksum !== artifact.checksum) {
+      throw new BadRequestException('Artifact checksum mismatch');
+    }
+    if (stored.size !== artifact.size) {
+      throw new BadRequestException('Artifact size mismatch');
+    }
+
+    return {
+      buffer: stored.buffer,
+      contentType: artifact.contentType,
+      size: artifact.size,
+      checksum: artifact.checksum,
+    };
   }
 }

@@ -122,7 +122,9 @@ export class QueueService {
     if (execution.workerId !== workerId) {
       throw new ForbiddenException('Execution not owned by this worker');
     }
-    await this.transitionState(workerId, execution, 'STARTING', 'RUNNING');
+    await this.transitionState(workerId, execution, 'STARTING', 'RUNNING', {
+      startedAt: new Date(),
+    });
   }
 
   async completeExecution(
@@ -450,6 +452,10 @@ export class QueueService {
 
     if (extraData?.completedAt) {
       data.completedAt = extraData.completedAt as Date;
+    }
+
+    if (extraData?.startedAt) {
+      data.startedAt = extraData.startedAt as Date;
     }
 
     if (extraData?.workerId !== undefined) {

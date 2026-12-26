@@ -1,0 +1,390 @@
+import { createHash } from 'crypto';
+
+jest.mock('dockerode', () => {
+  const mockDocker: any = {
+    createNetwork: jest.fn().mockResolvedValue({}),
+    createContainer: jest.fn(),
+    getNetwork: jest.fn(() => ({ inspect: jest.fn().mockResolvedValue({}) })),
+    modem: { demuxStream: jest.fn() },
+  };
+  (globalThis as any).__mockDocker = mockDocker;
+  return {
+    __esModule: true,
+    default: class {
+      constructor() {
+        return mockDocker;
+      }
+    },
+  };
+});
+
+import { DockerK6Executor } from '../src/execution/docker-k6-executor';
+import {
+  SECCOMP_PROFILE,
+  EXECUTION_NETWORK,
+  K6_CONTAINER_USER,
+  RUNTIME_SCRIPT_DIR,
+  RUNTIME_OUTPUT_DIR,
+  RUNTIME_SCRIPT_SIZE,
+  seccompRequired,
+} from '../src/execution/k6-runtime-config';
+
+const SCRIPT = 'export default function () { return 1; }';
+const SCRIPT_HASH = createHash('sha256').update(SCRIPT).digest('hex');
+
+interface RunBehavior {
+  exitCode?: number;
+  stdout?: string;
+  stderr?: string;
+  hang?: boolean;
+  duplicateMarker?: boolean;
+}
+
+interface CurrentOutput {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  hang: boolean;
+}
+
+let currentOutput: CurrentOutput = { stdout: '', stderr: '', exitCode: 0, hang: false };
+let pendingMarker = '';
+let lastInstrumentedScript = '';
+
+function makeFakeStream() {
+  const handlers: Record<string, Array<(...a: any[]) => void>> = {};
+  const stream: any = {
+    on(ev: string, fn: any) {
+      (handlers[ev] ||= []).push(fn);
+      return stream;
+    },
+    destroy() {
+      /* noop */
+    },
+    __emit(ev: string, ...args: any[]) {
+      (handlers[ev] || []).forEach((fn) => fn(...args));
+    },
+  };
+  return stream;
+}
+
+function makeExec(exitCode: number, _stdout: string, _stderr: string, _hang: boolean) {
+  return {
+    start: async () => makeFakeStream(),
+    inspect: async () => ({ ExitCode: exitCode }),
+  };
+}
+
+function makeContainer(run: RunBehavior, id = 'cid-test') {
+  const container: any = {
+    id,
+    start: jest.fn().mockResolvedValue({}),
+    stop: jest.fn().mockResolvedValue({}),
+    remove: jest.fn().mockResolvedValue({}),
+    kill: jest.fn().mockResolvedValue({}),
+    exec: jest.fn(async ({ Cmd }: any) => {
+      if (Cmd.some((t: string) => t.includes('base64 -d'))) {
+        const cmdStr = Cmd.join(' ');
+        const bm = cmdStr.match(/echo '([A-Za-z0-9+/=]+)'/);
+        const b64 = bm ? bm[1] : Cmd.find((t: string) => /^[A-Za-z0-9+/=]{20,}$/.test(t));
+        if (b64) {
+          const decoded = Buffer.from(b64, 'base64').toString('utf8');
+          lastInstrumentedScript = decoded;
+          const mm = decoded.match(/PEHUB_K6_SUMMARY_[0-9a-f]+:/);
+          if (mm) pendingMarker = mm[0];
+        }
+        currentOutput = { stdout: '', stderr: '', exitCode: 0, hang: false };
+        return makeExec(0, '', '', false);
+      }
+      const stdout = run.duplicateMarker
+        ? pendingMarker + pendingMarker + (run.stdout ?? '')
+        : pendingMarker + (run.stdout ?? '');
+      currentOutput = {
+        stdout,
+        stderr: run.stderr ?? '',
+        exitCode: run.exitCode ?? 0,
+        hang: !!run.hang,
+      };
+      return makeExec(run.exitCode ?? 0, stdout, run.stderr ?? '', !!run.hang);
+    }),
+    getArchive: jest.fn().mockRejectedValue(new Error('no archive')),
+  };
+  return container;
+}
+
+function installDemux(docker: any) {
+  docker.modem.demuxStream.mockReset().mockImplementation((stream: any, out: any, err: any) => {
+    if (currentOutput.stdout) out.write(Buffer.from(currentOutput.stdout));
+    if (currentOutput.stderr) err.write(Buffer.from(currentOutput.stderr));
+    out.end();
+    err.end();
+    // runExec never reads the exec stream, so it relies on the 'end' event to
+    // complete. Defer it so the captured stdout/stderr flush into the buffers.
+    if (!currentOutput.hang) setImmediate(() => stream.__emit('end'));
+  });
+}
+
+function setupDocker(container: any) {
+  const docker = (globalThis as any).__mockDocker;
+  docker.createNetwork.mockReset().mockResolvedValue({});
+  docker.createContainer.mockReset().mockResolvedValue(container);
+  installDemux(docker);
+  return docker;
+}
+
+function makeExecutor() {
+  return new DockerK6Executor({} as any, {} as any);
+}
+
+function snap(content: string, contentHash: string, durationSeconds = 30, extra: any = {}) {
+  return {
+    script: { content, contentHash, version: 1 },
+    executor: { type: 'k6', version: '2.4.0' },
+    approvedDestinations: [],
+    durationSeconds,
+    ...extra,
+  } as any;
+}
+
+describe('DockerK6Executor', () => {
+  afterEach(() => {
+    currentOutput = { stdout: '', stderr: '', exitCode: 0, hang: false };
+    pendingMarker = '';
+    lastInstrumentedScript = '';
+  });
+
+  describe('run validation (no docker)', () => {
+    it('returns invalid_script_content when script content is missing', async () => {
+      const ex = makeExecutor();
+      const r = await ex.run('exec-1', snap('', SCRIPT_HASH, 30));
+      expect(r.outcome).toBe('FAILED');
+      expect(r.failureCode).toBe('invalid_script_content');
+    });
+
+    it('returns script_content_hash_mismatch on hash mismatch', async () => {
+      const ex = makeExecutor();
+      const r = await ex.run('exec-1', snap(SCRIPT, 'deadbeef'.repeat(8), 30));
+      expect(r.outcome).toBe('FAILED');
+      expect(r.failureCode).toBe('script_content_hash_mismatch');
+    });
+
+    it('returns script_has_handleSummary when the script defines handleSummary', async () => {
+      const ex = makeExecutor();
+      const content = 'export function handleSummary() { return {}; }\n' + SCRIPT;
+      const r = await ex.run(
+        'exec-1',
+        snap(content, createHash('sha256').update(content).digest('hex'), 30),
+      );
+      expect(r.outcome).toBe('FAILED');
+      expect(r.failureCode).toBe('script_has_handleSummary');
+    });
+  });
+
+  describe('prepare validation (no docker)', () => {
+    const ex = makeExecutor();
+
+    it('throws invalid_snapshot for a non-object snapshot', async () => {
+      await expect(ex.prepare(null)).rejects.toThrow('invalid_snapshot');
+    });
+
+    it('throws unsupported_executor_type for a non-k6 executor', async () => {
+      await expect(
+        ex.prepare({ executor: { type: 'other', version: '1' }, script: { content: 'x', contentHash: 'h' } }),
+      ).rejects.toThrow('unsupported_executor_type');
+    });
+
+    it('throws missing_executor_version when version is absent', async () => {
+      await expect(
+        ex.prepare({ executor: { type: 'k6' }, script: { content: 'x', contentHash: 'h' } }),
+      ).rejects.toThrow('missing_executor_version');
+    });
+
+    it('throws invalid_script when the script block is missing', async () => {
+      await expect(ex.prepare({ executor: { type: 'k6', version: '1' } })).rejects.toThrow('invalid_script');
+    });
+
+    it('throws missing_script_content for empty content', async () => {
+      await expect(
+        ex.prepare({ executor: { type: 'k6', version: '1' }, script: { content: '', contentHash: 'h' } }),
+      ).rejects.toThrow('missing_script_content');
+    });
+
+    it('throws missing_script_content_hash when contentHash is absent', async () => {
+      await expect(
+        ex.prepare({ executor: { type: 'k6', version: '1' }, script: { content: 'x' } }),
+      ).rejects.toThrow('missing_script_content_hash');
+    });
+
+    it('resolves for a valid snapshot', async () => {
+      await expect(ex.prepare(snap(SCRIPT, SCRIPT_HASH, 30))).resolves.toBeUndefined();
+    });
+  });
+
+  describe('run execution (docker mocked)', () => {
+    it('completes, parses summary with _pehub, enforces the security config, and cleans up', async () => {
+      const WEIRD_MSG = 'he said "hi" {nested} \\ end';
+      const summary = {
+        options: { noColor: true },
+        metrics: {
+          http_reqs: { type: 'counter', values: { count: 3, rate: 3 } },
+          http_req_duration: { type: 'trend', values: { avg: 12.5, 'p(95)': 20, max: 30 } },
+          weird: { type: 'gauge', values: { msg: WEIRD_MSG } },
+        },
+        root_group: { name: 'root', children: [] },
+      };
+      const container = makeContainer({ exitCode: 0, stdout: JSON.stringify(summary) });
+      const docker = setupDocker(container);
+      const ex = makeExecutor();
+
+      const r = await ex.run('exec-ok', snap(SCRIPT, SCRIPT_HASH, 30));
+
+      expect(r.outcome).toBe('COMPLETED');
+      expect(r.exitCode).toBe(0);
+      expect(r.containerId).toBe(container.id);
+      expect(r.summary).toBeDefined();
+      const s = r.summary as any;
+      expect(s.metrics.http_reqs.values.count).toBe(3);
+      expect(s.metrics.http_req_duration.values.avg).toBe(12.5);
+      // exercises extractJsonAfterMarker string-escape + nested-brace-in-string handling
+      expect(s.metrics.weird.values.msg).toBe(WEIRD_MSG);
+      expect(s._pehub.originalScriptHash).toBe(SCRIPT_HASH);
+      expect(s._pehub.instrumentedScriptHash).toBe(
+        createHash('sha256').update(lastInstrumentedScript).digest('hex'),
+      );
+      expect(lastInstrumentedScript).toContain('PEHUB_K6_SUMMARY_');
+
+      const cfg = docker.createContainer.mock.calls[0][0];
+      expect(cfg.Image).toBeDefined();
+      expect(cfg.HostConfig.ReadonlyRootfs).toBe(true);
+      expect(cfg.HostConfig.CapDrop).toContain('ALL');
+      expect(cfg.User).toBe(K6_CONTAINER_USER);
+      expect(cfg.HostConfig.NetworkMode).toBe(EXECUTION_NETWORK);
+      expect(cfg.HostConfig.Tmpfs[RUNTIME_SCRIPT_DIR]).toContain(RUNTIME_SCRIPT_SIZE);
+      expect(cfg.HostConfig.Tmpfs[RUNTIME_OUTPUT_DIR]).toBeDefined();
+      expect(cfg.HostConfig.Memory).toBeGreaterThan(0);
+      expect(cfg.HostConfig.PidsLimit).toBeGreaterThan(0);
+      if (process.platform !== 'win32') {
+        expect(cfg.HostConfig.SecurityOpt).toEqual([`seccomp=${SECCOMP_PROFILE}`]);
+      }
+
+      expect(container.remove).toHaveBeenCalled();
+      expect(container.stop).toHaveBeenCalled();
+    });
+
+    it('returns k6_timeout when k6 exceeds the execution timeout', async () => {
+      const container = makeContainer({ hang: true, exitCode: 0 });
+      setupDocker(container);
+      const ex = makeExecutor();
+
+      const r = await ex.run('exec-timeout', snap(SCRIPT, SCRIPT_HASH, 0.5));
+
+      expect(r.outcome).toBe('FAILED');
+      expect(r.failureCode).toBe('k6_timeout');
+      expect(r.exitCode).toBeNull();
+      expect(container.kill).toHaveBeenCalled();
+    });
+
+    it('returns k6_non_zero_exit when k6 exits non-zero', async () => {
+      const container = makeContainer({ exitCode: 1, stderr: 'k6: boom' });
+      setupDocker(container);
+      const ex = makeExecutor();
+
+      const r = await ex.run('exec-fail', snap(SCRIPT, SCRIPT_HASH, 30));
+
+      expect(r.outcome).toBe('FAILED');
+      expect(r.failureCode).toBe('k6_non_zero_exit');
+      expect(r.failureMessage).toContain('exited with code 1');
+      expect(r.stderr).toContain('k6: boom');
+    });
+
+    it('returns k6_runtime_error when container creation fails unexpectedly', async () => {
+      const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      docker.createContainer.mockReset().mockRejectedValue(new Error('boom'));
+      docker.modem.demuxStream.mockReset();
+
+      const ex = makeExecutor();
+      const r = await ex.run('exec-err', snap(SCRIPT, SCRIPT_HASH, 30));
+
+      expect(r.outcome).toBe('FAILED');
+      expect(r.failureCode).toBe('k6_runtime_error');
+    });
+
+    it('falls back to no seccomp when createContainer rejects with a seccomp error', async () => {
+      const container = makeContainer({
+        exitCode: 0,
+        stdout: JSON.stringify({ metrics: { m: { type: 'counter', values: { count: 1 } } } }),
+      });
+const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      const seccompFlags: boolean[] = [];
+      // Reject only when seccomp is requested, forcing the executor to retry
+      // without it; resolve the no-seccomp fallback. Capture the seccomp flag
+      // at call time (the executor's fallback shallow-copies and strips it).
+      docker.createContainer.mockReset().mockImplementation(async (config: any) => {
+        seccompFlags.push(!!config.HostConfig?.SecurityOpt);
+        if (config.HostConfig?.SecurityOpt) {
+          throw new Error('seccomp profile invalid');
+        }
+        return container;
+      });
+      installDemux(docker);
+
+      const ex = makeExecutor();
+      const r = await ex.run('exec-seccomp', snap(SCRIPT, SCRIPT_HASH, 30));
+
+       expect(r.outcome).toBe('COMPLETED');
+       if (process.platform !== 'win32') {
+         expect(seccompFlags).toEqual([true, false]);
+       } else {
+         expect(seccompFlags).toEqual([false]);
+       }
+    });
+
+     it('fails closed when seccomp is required but unavailable', async () => {
+       const container = makeContainer({
+         exitCode: 0,
+         stdout: JSON.stringify({ metrics: { m: { type: 'counter', values: { count: 1 } } } }),
+       });
+       const docker = (globalThis as any).__mockDocker;
+       docker.createNetwork.mockReset().mockResolvedValue({});
+       docker.createContainer.mockReset().mockImplementation(async (config: any) => {
+         if (config.HostConfig?.SecurityOpt) {
+           throw new Error('seccomp profile invalid');
+         }
+         return container;
+       });
+       installDemux(docker);
+
+       const prev = process.env.PEHUB_SECCOMP_REQUIRED;
+       process.env.PEHUB_SECCOMP_REQUIRED = 'true';
+        try {
+          const ex = makeExecutor();
+          const r = await ex.run('exec-seccomp-required', snap(SCRIPT, SCRIPT_HASH, 30));
+          if (process.platform !== 'win32') {
+            expect(r.outcome).toBe('FAILED');
+            expect(r.failureCode).toBe('k6_runtime_error');
+          } else {
+            expect(r.outcome).toBe('COMPLETED');
+          }
+        } finally {
+         if (prev === undefined) delete process.env.PEHUB_SECCOMP_REQUIRED;
+         else process.env.PEHUB_SECCOMP_REQUIRED = prev;
+       }
+      });
+      it('rejects the summary when the marker appears more than once (spoofing)', async () => {
+       const container = makeContainer({
+        exitCode: 0,
+        stdout: JSON.stringify({ metrics: { m: { type: 'counter', values: { count: 1 } } } }),
+        duplicateMarker: true,
+      });
+      setupDocker(container);
+      const ex = makeExecutor();
+
+      const r = await ex.run('exec-dup', snap(SCRIPT, SCRIPT_HASH, 30));
+
+      // Current behavior: exit 0 but the untrusted summary is suppressed.
+      expect(r.summary).toBeNull();
+    });
+  });
+});

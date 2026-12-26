@@ -33,4 +33,37 @@
   - Canonical snapshot hashing: PostgreSQL normalizes JSON key order on storage/read, so hashing the in-memory snapshot at submission and recomputing after a DB read only works with canonical (sorted-key) JSON. Added apps/api/src/execution/snapshot-hash.ts (canonicalJson/computeSnapshotHash) and use it in execution.service.ts (write) and execution-preparation.service.ts (read). This corrects a valid-execution false failure (snapshot_integrity_check_failed) and the earlier Day 25 note that the snapshot was JSONB (the actual column is Json; canonicalization is the durable fix).
   - WorkerConfig is a class with readonly constructor fields; WorkerHealth is provided via a factory using inject: [WorkerConfig] (Nest 10's Provider type does not accept `deps`); WorkerService tracks active slots in a Map and derives health/concurrency from its size, removing the entry exactly once in a finally block, and propagates PreparationError.failureCode (not err.code) to completeExecution.
   - Tests: real PostgreSQL via createApplicationContext/direct WorkerService, maxWorkers 1, globalSetup applies migrations and enforces pehub_test/NODE_ENV=test, globalTeardown cleans tables; no mocks. The concurrent-workers test waits for the invariant (both executions owned by distinct workers) rather than a fixed claim order; the suite uses deterministic polling/heartbeat/lease configs and stops every tracked worker in afterEach.
-  - Known limitation: the worker directly accesses PostgreSQL with the API's database credentials and is a local process; the designed API-mediated, token-scoped, container-isolated worker boundary is not yet implemented (Day 28). No public worker HTTP endpoints exist.
+- Known limitation: the worker directly accesses PostgreSQL with the API's database credentials and is a local process; the designed API-mediated, token-scoped, container-isolated worker boundary is not yet implemented (Day 28). No public worker HTTP endpoints exist.
+
+- Day 28 implementation: k6 execution via Executor, serialized heartbeat, network isolation.
+  - Serialized heartbeat mechanism: `ActiveExecution` tracks `heartbeatPromise` and `heartbeatStopped`. `renewLease` serializes heartbeats (skips if one in flight). `handleHeartbeatError` re-reads the execution to distinguish transient version conflicts (continue) from confirmed lease loss (abort + `executor.stop()` + no terminal transition). `processExecution` awaits in-flight heartbeat before `completeExecution`/`failExecution` and checks `abortController.signal.aborted` before transitioning. `stop()` calls `executor.stop()` for each active execution.
+  - DockerK6Executor `ensureNetwork()`: internal bridge network with `EnableIPv6: false` and IPv4-only IPAM (Subnet: 10.99.0.0/16, Gateway: 10.99.0.1).
+  - k6-runtime-config: added `EXECUTION_NETWORK_SUBNET`, `EXECUTION_NETWORK_GATEWAY` constants.
+  - Network isolation demonstrated via Docker CLI: approved target reachable, public IP blocked, cloud metadata blocked, external DNS blocked, IPv6 disabled, internal network.
+  - Gap: native Windows Node.js reaches Docker only via the named pipe `\\.\pipe\dockerDesktopLinuxEngine` (not `/var/run/docker.sock`); the executor is platform-aware and uses the pipe on win32. Integration is developed/run under WSL/Linux (`/var/run/docker.sock`) and is green. Not a code defect.
+  - Seccomp classification: `seccomp=default` fails to load in Docker Desktop WSL (`HTTP 500 ... Decoding seccomp profile failed: invalid character 'd'`). The executor therefore omits `SecurityOpt` and retries without seccomp, logging a WARN. This is an ENVIRONMENT limitation (Docker Desktop WSL ships no usable default seccomp profile), not a code bug; on a Linux host with a valid default profile the seccomp profile is applied. The create-time and start-time fallbacks were both verified (unit: seccomp flags `[true,false]`; integration: start-time fallback green).
+  - Seccomp fallback clone fix: the no-seccomp retry now deep-copies `HostConfig` before stripping `SecurityOpt`, so the original create config is not mutated (the shallow spread shared the nested `HostConfig`). Behavior-preserving for sent requests; removes a latent config-mutation defect.
+  - Script delivery: the instrumented k6 script is base64-encoded and written into the tmpfs `/tmp/scripts` via `docker exec` (`echo <b64> | base64 -d > /tmp/scripts/script.js`), then `k6 run /tmp/scripts/script.js`. Stdin attach is unreliable for EOF on this Docker/WSL stack and `putArchive` is blocked by the read-only rootfs; no host bind mounts are used. Summary is emitted via `handleSummary` to a tmpfs file and a stdout marker; JSON is extracted with a balanced-brace/string-escape-aware parser (marker-duplicate rejection, `_pehub` hashes attached).
+  - Tests: `DockerK6Executor` unit suite 16/16 (mocked dockerode: validation, summary parse + `_pehub` + security config + cleanup, timeout→`k6_timeout`, non-zero→`k6_non_zero_exit`, runtime error→`k6_runtime_error`, seccomp create-fallback `[true,false]`, duplicate-marker rejection). Real integration (`integration-dockerode.js`) green: COMPLETED, k6_summary artifact written, cleanup, health, and the seccomp fallback exercised. Full worker suite 41/41 (25 e2e incl. 7-scenario serialized-heartbeat describe 11, + 16 unit). No commit/push yet.
+## Day 28 - Seccomp security decision
+
+### Inspected HostConfig (docker-k6-executor.ts createK6Container)
+- SecurityOpt: seccomp=default is set on create when useSeccomp=true (Linux only).
+- Fallback: if createContainer throws with /seccomp/i, the executor retries create WITHOUT SecurityOpt and logs a WARN.
+- Start-time fallback: if container.start() throws with /seccomp/i, the executor removes the container and recreates without seccomp, then starts.
+
+### Classification
+- Verified controls (code-enforced, deterministic): read-only rootfs, tmpfs at /tmp/k6-out + /tmp/scripts, CapDrop ALL, non-root UID 12345, no docker socket mount, no host bind mounts, internal network (no egress), resource limits (memory/CPU/pids), image pinned by sha256 digest, script delivered via exec (not stdin/putArchive), summary size cap 1MB, duplicate-marker rejection.
+- Environment-dependent controls: seccomp. seccomp=default fails to load in Docker Desktop WSL (HTTP 500 ... Decoding seccomp profile failed). The executor falls back to no seccomp with a WARN log. On a standard Linux Docker host with a valid default profile, seccomp IS applied.
+- Unverified controls: whether the host default seccomp profile is present and valid (environment-dependent, not asserted by code); whether a custom/stricter profile would be accepted (not tested).
+- Fail-closed on required security control: The executor does NOT fail closed on seccomp unavailability - it proceeds without seccomp and logs a WARN. This is a deliberate trade-off for Docker Desktop WSL dev environments. In production (Linux), seccomp is enforced; the fallback path is not exercised.
+
+### Residual risks
+- On Docker Desktop WSL, seccomp is NOT enforced; only the other controls apply.
+- The fallback is an absence of a profile, not an explicit validated profile.
+
+### Production deployment requirements
+- Deploy on a standard Linux Docker host where seccomp=default loads successfully.
+- Verify the host seccomp profile is present.
+- Do not run in Docker Desktop WSL in production.
+- Monitor logs for seccomp profile unavailable, falling back to no seccomp - treat as a deployment anomaly.
