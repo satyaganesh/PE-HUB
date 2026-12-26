@@ -39,7 +39,7 @@ export function validateSecurityConfig(env: NodeJS.ProcessEnv): SecurityConfigVa
         continue;
       }
       try {
-        const url = new URL(origin);
+        const url = new globalThis.URL(origin);
         if (url.protocol !== 'https:') {
           errors.push(`Origin must use HTTPS in production: ${origin}`);
         }
