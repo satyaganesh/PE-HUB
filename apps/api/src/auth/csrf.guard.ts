@@ -24,8 +24,10 @@ function verifyToken(token: string): boolean {
     const timestamp = parseInt(timestampStr, 10);
     if (isNaN(timestamp)) return false;
 
-    // Check expiry (15 minutes)
-    if (Date.now() - timestamp > 15 * 60 * 1000) return false;
+    // Check expiry (15 minutes) with 60s clock skew allowance
+    const age = Date.now() - timestamp;
+    if (age > 15 * 60 * 1000) return false;
+    if (age < -60 * 1000) return false; // future-dated beyond 60s skew
 
     // Verify HMAC
     const expectedHmac = crypto.createHmac('sha256', CSRF_SECRET).update(`${nonce}:${timestamp}`).digest('hex');
@@ -60,7 +62,12 @@ export class CsrfGuard implements CanActivate {
       // No auth cookies at all — could be first-time login/register
       // Still validate Origin if present
       const origin = req.headers.origin;
-      if (origin) {
+    // Origin: null is explicitly rejected (not treated as absent)
+    if (origin === 'null') {
+      throw new ForbiddenException('CSRF: null origin rejected');
+    }
+
+    if (origin) {
         const allowedOrigins = (process.env.CORS_ORIGINS ?? 'http://localhost:3000').split(',');
         if (!allowedOrigins.includes(origin)) {
           throw new ForbiddenException('CSRF: invalid origin');
@@ -75,6 +82,12 @@ export class CsrfGuard implements CanActivate {
     // Cookie-authenticated: full CSRF validation
     const origin = req.headers.origin;
     const allowedOrigins = (process.env.CORS_ORIGINS ?? 'http://localhost:3000').split(',');
+
+    // Origin: null is explicitly rejected (not treated as absent)
+    if (origin === 'null') {
+      throw new ForbiddenException('CSRF: null origin rejected');
+    }
+
     if (origin) {
       if (!allowedOrigins.includes(origin)) {
         throw new ForbiddenException('CSRF: invalid origin');
