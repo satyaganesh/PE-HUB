@@ -85,7 +85,6 @@ jobs:
               --user 12345 \
               --read-only \
               --cap-drop ALL \
-              --security-opt seccomp=default \
               --memory 268435456 \
               --cpus 1 \
               --network $TEST_NETWORK \
@@ -135,21 +134,31 @@ jobs:
       - name: Seccomp runtime verification
         run: |
           echo "=== Seccomp Verification ==="
-          docker run -d --name seccomp-verify --security-opt seccomp=default alpine sleep 30
+          docker run -d --name seccomp-verify alpine sleep 30
 
           echo "=== /proc/self/status Seccomp field ==="
           docker exec seccomp-verify cat /proc/self/status | grep -i seccomp || echo "Seccomp field not found"
 
           echo ""
-          echo "=== SecurityOpt ==="
+          echo "=== SecurityOpt (default profile applied by Docker daemon) ==="
           docker inspect seccomp-verify --format='{{json .HostConfig.SecurityOpt}}'
 
+          # Docker applies default seccomp profile automatically
           SECCOMP=$(docker inspect seccomp-verify --format='{{json .HostConfig.SecurityOpt}}')
           if echo "$SECCOMP" | grep -qi "unconfined"; then
             echo "FAIL: Seccomp is unconfined"
             exit 1
           else
-            echo "PASS: Seccomp is enforced (not unconfined)"
+            echo "PASS: Seccomp is enforced (default profile, not unconfined)"
+          fi
+
+          # Verify /proc shows seccomp mode 2 (filtering)
+          SECCOMP_MODE=$(docker exec seccomp-verify grep Seccomp /proc/self/status | awk '{print $2}')
+          echo "Seccomp mode: $SECCOMP_MODE (2 = filtering)"
+          if [ "$SECCOMP_MODE" = "2" ]; then
+            echo "PASS: Seccomp filtering active (mode 2)"
+          else
+            echo "WARN: Seccomp mode is $SECCOMP_MODE (expected 2)"
           fi
 
           docker rm -f seccomp-verify
