@@ -148,8 +148,9 @@ export function assertImmutableImagePin(image: string): void {
 /**
  * Egress proxy image for destination-aware network enforcement.
  * The proxy runs alongside k6 and enforces the approved destination allowlist.
+ * Built from apps/worker/Dockerfile.proxy.
  */
-export const EGRESS_PROXY_IMAGE = 'node:20-alpine';
+export const EGRESS_PROXY_IMAGE = 'pe-hub-egress-proxy:latest';
 export const EGRESS_PROXY_PORT = 3128;
 export const EGRESS_PROXY_MEMORY_BYTES = 128 * 1024 * 1024; // 128MB
 export const EGRESS_PROXY_CPU_QUOTA = 50000; // 0.5 CPU
