@@ -133,7 +133,7 @@ function setupDocker(container: any) {
 }
 
 function makeExecutor() {
-  return new DockerK6Executor({} as any, {} as any);
+  return new DockerK6Executor({} as any, {} as any, { isPlatformSupported: () => false, createExecutionNetwork: async () => ({ success: false, error: 'mock' }), destroyExecutionNetwork: async () => {} } as any);
 }
 
 function snap(content: string, contentHash: string, durationSeconds = 30, extra: any = {}) {

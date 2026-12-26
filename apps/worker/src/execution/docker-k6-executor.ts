@@ -39,6 +39,7 @@ import {
   EGRESS_PROXY_CPU_QUOTA,
   EGRESS_PROXY_CPU_PERIOD,
 } from './k6-runtime-config';
+import { NetworkEnforcementService } from './network-enforcement.service';
 import { extractFileFromTar } from './tar-util';
 
 assertImmutableImagePin(K6_RUNTIME_IMAGE);
@@ -79,6 +80,7 @@ export class DockerK6Executor implements Executor {
   constructor(
     private readonly prisma: PrismaService,
     private readonly queueSvc: QueueService,
+    private readonly networkEnforcement: NetworkEnforcementService,
   ) {
     // On Windows (Docker Desktop), the daemon is exposed via a named pipe.
     // On Linux, it is exposed via a Unix domain socket at /var/run/docker.sock.
@@ -180,6 +182,29 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     const instrumentedHash = createHash('sha256').update(instrumentedScript).digest('hex');
 
     await this.ensureNetwork();
+
+    // Create execution-specific network boundary for egress enforcement
+    const networkBoundary = await this.networkEnforcement.createExecutionNetwork({
+      executionId,
+      proxyIp: '10.200.1.1',
+      proxyPort: EGRESS_PROXY_PORT,
+      approvedDestinations: approvedDestinations.map((d: string) => {
+        try {
+          const url = new globalThis.URL(d.includes('://') ? d : `https://${d}`);
+          return { hostname: url.hostname, port: parseInt(url.port || '443', 10) };
+        } catch {
+          return { hostname: d, port: 443 };
+        }
+      }),
+    });
+    if (!networkBoundary.success) {
+      this.logger.error('Network enforcement setup failed - execution rejected', {
+        executionId,
+        error: networkBoundary.error,
+      });
+      return this.failResult('network_enforcement_failed', `Network boundary creation failed: ${networkBoundary.error}`);
+    }
+    this.logger.log('Execution network boundary created', { executionId, namespace: networkBoundary.namespaceName });
 
     // Start egress proxy for destination-aware network enforcement
     let proxyContainer: Docker.Container | undefined;
@@ -295,6 +320,12 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
         try { await proxyContainer.stop({ t: 5 }); } catch { /* best effort */ }
         try { await proxyContainer.remove({ force: true }); } catch { /* best effort */ }
         this.activeContainers.delete(`proxy-${executionId}`);
+      }
+      // Clean up execution network boundary
+      try {
+        await this.networkEnforcement.destroyExecutionNetwork(executionId);
+      } catch (cleanupErr) {
+        this.logger.error('Network boundary cleanup failed', { executionId, error: String(cleanupErr) });
       }
       this.activeContainers.delete(executionId);
     }
