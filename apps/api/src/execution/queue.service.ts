@@ -1,6 +1,7 @@
-import { Injectable, ConflictException, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Injectable, ConflictException, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Execution, ExecutionStatus } from '@prisma/client';
+import { ObservabilityService } from '../observability/observability.service';
 
 export const DEFAULT_LEASE_DURATION_MS = 300_000;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
@@ -45,7 +46,19 @@ interface StaleRecoveryResult {
 export class QueueService {
   private shuttingDown = false;
 
-  constructor(private prisma: PrismaService) {}
+  constructor(private prisma: PrismaService, @Optional() private readonly observability?: ObservabilityService) {}
+
+  private emitExecutionMetric(
+    fn: (obs: ObservabilityService) => void,
+  ): void {
+    if (this.observability) {
+      try {
+        fn(this.observability);
+      } catch {
+        // Metrics emission must never fail an execution transition.
+      }
+    }
+  }
 
   async enqueue(executionId: string): Promise<Execution> {
     const execution = await this.prisma.execution.findUnique({ where: { id: executionId } });
@@ -76,7 +89,8 @@ export class QueueService {
       RETURNING e.*
     `, workerId, leaseDurationMs);
 
-    return result[0] ?? null;
+    const claimed = result[0] ?? null;
+    return claimed;
   }
 
   async heartbeat(
@@ -219,6 +233,8 @@ export class QueueService {
       );
     }
 
+    this.emitExecutionMetric((obs) => obs.recordTerminalTransition(outcome, execution.executorType));
+
     // Create terminal event only after the conditional update succeeded.
     await this.prisma.executionEvent.create({
       data: {
@@ -340,6 +356,8 @@ export class QueueService {
                 'lease expired, or version conflict',
             );
           }
+
+          this.emitExecutionMetric((obs) => obs.recordTerminalTransition('FAILED', execution.executorType));
 
           await tx.executionEvent.create({
             data: {
@@ -488,6 +506,8 @@ export class QueueService {
       if (!updated) {
         throw new ForbiddenException('Stale recovery conflict: version or lease changed');
       }
+
+      this.emitExecutionMetric((obs) => obs.recordTerminalTransition('FAILED', exec.executorType));
 
       await tx.executionEvent.create({
         data: {
