@@ -214,3 +214,89 @@ jobs:
           name: docker-integration-logs
           path: /tmp/docker-test-output.txt
           retention-days: 30
+
+  linux-network-security:
+    name: Linux Network Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: pehub
+          POSTGRES_DB: pehub_test
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pehub_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
+      NODE_ENV: test
+      PROXY_IMAGE: pe-hub-egress-proxy:latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build worker
+        working-directory: apps/worker
+        run: npm run build
+
+      - name: Build proxy image
+        run: |
+          echo "Building proxy image from Dockerfile.proxy..."
+          docker build -t pe-hub-egress-proxy:latest -f apps/worker/Dockerfile.proxy apps/worker
+          echo "Image ID:"
+          docker inspect pe-hub-egress-proxy:latest --format='{{.Id}}'
+          echo "Image user:"
+          docker inspect pe-hub-egress-proxy:latest --format='{{.Config.User}}'
+
+      - name: Verify Docker and kernel capabilities
+        run: |
+          echo "=== Kernel ==="
+          uname -a
+          echo ""
+          echo "=== Docker version ==="
+          docker version
+          echo ""
+          echo "=== Internal network capability test ==="
+          docker network create --internal --driver bridge --subnet 172.31.0.0/24 --gateway 172.31.0.1 pehub-cap-test 2>&1 || echo "Internal network creation failed"
+          docker run --rm --network pehub-cap-test alpine:3.18 sh -c 'ip route show default 2>&1 || echo "No default route (expected for internal network)"' 2>&1 || true
+          docker network rm pehub-cap-test 2>/dev/null || true
+          echo ""
+          echo "=== IPv6 check ==="
+          docker run --rm alpine:3.18 sh -c 'cat /proc/net/if_inet6 2>/dev/null | head -5 || echo "No IPv6"'
+
+      - name: Run Linux network security tests
+        working-directory: apps/worker
+        env:
+          PROXY_IMAGE: pe-hub-egress-proxy:latest
+        run: node test/linux-network-security.js 2>&1 | tee /tmp/network-security-output.txt
+
+      - name: Verify no stale resources
+        if: always()
+        run: |
+          echo "=== Stale containers ==="
+          docker ps -a --filter "name=pehub-" --format "{{.Names}} {{.Status}}" 2>&1 || true
+          echo ""
+          echo "=== Stale networks ==="
+          docker network ls --filter "name=pehub-" --format "{{.Name}} {{.Driver}}" 2>&1 || true
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: network-security-logs
+          path: /tmp/network-security-output.txt
+          retention-days: 30
