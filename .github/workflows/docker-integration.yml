@@ -250,6 +250,7 @@ jobs:
         run: npm ci
 
       - name: Prisma generate
+        working-directory: apps/api
         env:
           DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
         run: npx prisma generate
