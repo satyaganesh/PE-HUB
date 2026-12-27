@@ -65,6 +65,7 @@ class SockFilter(ctypes.Structure):
 
 
 class SockFprog(ctypes.Structure):
+    _pack_ = 1  # No padding between fields
     _fields_ = [
         ("len", ctypes.c_ushort),
         ("filter", ctypes.POINTER(SockFilter)),
@@ -91,19 +92,15 @@ def get_errno():
 
 
 def main():
-    # Step 1: Enable no_new_privs (required for unprivileged seccomp filter)
+    print("Step 1: Enable no_new_privs", flush=True)
     ret = libc.syscall(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
     if ret != 0:
         errno = get_errno()
-        print(json.dumps({"error": f"prctl(NO_NEW_PRIVS) failed: {ret}", "errno": errno}))
+        print(json.dumps({"error": f"prctl(NO_NEW_PRIVS) failed: {ret}", "errno": errno}), flush=True)
         sys.exit(1)
+    print("Step 1: Done", flush=True)
 
-    # Step 2: Create BPF filter program that denies getppid
-    # Instructions:
-    # 0: Load syscall number from offset 0 in seccomp_data
-    # 1: If syscall == 110 (getppid), jump to instruction 2, else instruction 3
-    # 2: Return SECCOMP_RET_ERRNO | EPERM
-    # 3: Return SECCOMP_RET_ALLOW
+    print("Step 2: Create BPF filter", flush=True)
     filters = (SockFilter * 4)()
     filters[0].code = BPF_LD | BPF_W | BPF_ABS
     filters[0].jt = 0
@@ -125,20 +122,25 @@ def main():
     filters[3].jf = 0
     filters[3].k = SECCOMP_RET_ALLOW
 
-    # Step 3: Apply seccomp filter
     prog = SockFprog()
     prog.len = 4
     prog.filter = filters
 
+    print(f"SockFprog size: {ctypes.sizeof(prog)}", flush=True)
+    print(f"SockFilter size: {ctypes.sizeof(SockFilter)}", flush=True)
+
+    print("Step 3: Apply seccomp filter", flush=True)
     ret = libc.syscall(SYS_prctl, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(prog), 0, 0)
     if ret != 0:
         errno = get_errno()
-        print(json.dumps({"error": f"prctl(SECCOMP) failed: {ret}", "errno": errno}))
+        print(json.dumps({"error": f"prctl(SECCOMP) failed: {ret}", "errno": errno}), flush=True)
         sys.exit(1)
+    print("Step 3: Done", flush=True)
 
-    # Step 4: Test getppid
+    print("Step 4: Test getppid", flush=True)
     result = libc.syscall(SYS_getppid)
     errno = get_errno()
+    print(f"getppid result: {result}, errno: {errno}", flush=True)
 
     output = {
         "architecture": os.uname().machine,
@@ -152,7 +154,7 @@ def main():
         },
     }
 
-    print(json.dumps(output, indent=2))
+    print(json.dumps(output, indent=2), flush=True)
     sys.exit(0)
 
 
