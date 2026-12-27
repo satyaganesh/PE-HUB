@@ -235,6 +235,7 @@ async function main() {
   // --- Custom seccomp profile (denies getppid) ---
   const customProfile = {
     defaultAction: "SCMP_ACT_ALLOW",
+    arch: "x86_64",
     syscalls: [
       {
         names: ["getppid"],
