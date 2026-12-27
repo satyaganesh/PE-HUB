@@ -91,7 +91,7 @@ libc.syscall.restype = ctypes.c_long
 def get_errno():
     fn = libc.__errno_location
     fn.restype = ctypes.POINTER(ctypes.c_int)
-    return fn.contents.value
+    return fn().contents.value
 
 
 def read_seccomp_status():
