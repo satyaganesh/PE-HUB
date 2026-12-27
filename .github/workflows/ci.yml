@@ -42,7 +42,7 @@ jobs:
         run: npm ci
 
       - name: Install ESLint (transient, not in package.json)
-        run: npm install --no-save eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin
+        run: npm install --no-save eslint @eslint/js @typescript-eslint/parser @typescript-eslint/eslint-plugin
         working-directory: apps/api
 
       - name: Prisma validate
@@ -111,7 +111,7 @@ jobs:
         run: npm ci
 
       - name: Install ESLint (transient, not in package.json)
-        run: npm install --no-save eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin
+        run: npm install --no-save eslint @eslint/js @typescript-eslint/parser @typescript-eslint/eslint-plugin
         working-directory: apps/worker
 
       - name: Prisma validate
@@ -173,7 +173,7 @@ jobs:
         run: npm ci
 
       - name: Install ESLint (transient, not in package.json)
-        run: npm install --no-save eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin
+        run: npm install --no-save eslint @eslint/js @typescript-eslint/parser @typescript-eslint/eslint-plugin
         working-directory: apps/web
 
       - name: Lint

@@ -309,3 +309,63 @@ jobs:
           name: network-security-logs
           path: /tmp/network-security-output.txt
           retention-days: 30
+
+  seccomp-syscall-denial:
+    name: Seccomp Syscall Denial
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Pull k6 runtime image (production pin)
+        run: |
+          echo "Pulling production k6 runtime image..."
+          docker pull grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e
+          echo "Image digest:"
+          docker inspect grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e --format='{{.Id}}'
+
+      - name: Pull test image
+        run: |
+          echo "Pulling python3:3.11-alpine test image..."
+          docker pull python3:3.11-alpine
+
+      - name: Verify kernel and Docker versions
+        run: |
+          echo "=== Kernel ==="
+          uname -a
+          echo ""
+          echo "=== Docker version ==="
+          docker version
+
+      - name: Run seccomp syscall denial tests
+        working-directory: apps/worker
+        run: |
+          set -o pipefail
+          node test/seccomp-syscall-denial.js 2>&1 | tee /tmp/seccomp-test-output.txt
+
+      - name: Print kernel/Docker evidence
+        if: always()
+        run: |
+          echo "=== Kernel ==="
+          uname -a
+          echo ""
+          echo "=== Docker server version ==="
+          docker version --format 'Server: {{.Server.Version}}' 2>/dev/null || docker version
+
+      - name: Upload seccomp test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: seccomp-syscall-denial-logs
+          path: /tmp/seccomp-test-output.txt
+          retention-days: 30
