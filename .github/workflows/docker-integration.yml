@@ -288,7 +288,10 @@ jobs:
         working-directory: apps/worker
         env:
           PROXY_IMAGE: pe-hub-egress-proxy:latest
-        run: node test/linux-network-security.js 2>&1 | tee /tmp/network-security-output.txt
+        run: |
+          set -o pipefail
+          ls dist/worker/src/execution/docker-network-enforcement.js
+          node test/linux-network-security.js 2>&1 | tee /tmp/network-security-output.txt
 
       - name: Verify no stale resources
         if: always()

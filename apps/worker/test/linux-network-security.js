@@ -3,7 +3,7 @@
 // to prove k6 cannot bypass its assigned egress proxy.
 
 const { execSync, spawn } = require('child_process');
-const { DockerNetworkEnforcement } = require('../dist/execution/docker-network-enforcement');
+const { DockerNetworkEnforcement } = require('../dist/worker/src/execution/docker-network-enforcement');
 const Docker = require('dockerode');
 
 const docker = new Docker({ socketPath: '/var/run/docker.sock' });
