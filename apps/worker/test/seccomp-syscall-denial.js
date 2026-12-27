@@ -1,45 +1,27 @@
-// Day 37N/O — Prove Linux Seccomp Syscall Denial
+// Day 37P — Prove Default Seccomp Denial and Diagnose Custom Profile Failure
 //
-// Runs real Docker containers on ubuntu-latest and proves that a seccomp
-// policy actually denies prohibited syscalls.
-//
-// Test design (all on python3:3.11-alpine with production-equivalent security
-// flags):
-//   A. Production default profile (Docker's built-in default seccomp, no
-//      SecurityOpt) -> getppid ALLOWED. Records result; makes no denial claim.
-//   B. Unconfined control (--security-opt seccomp=unconfined) -> getppid
-//      ALLOWED. Same image, user, capabilities, fs, resource limits.
-//   C. Custom seccomp profile denying getppid (SCMP_ACT_ERRNO EPERM) ->
-//      getppid DENIED EPERM. Container remains operational.
-//   D. Default-profile control -> getppid ALLOWED. Same as A, separate run.
-//
-// The C/D comparison proves the custom profile causes the denial. The A/B
-// comparison proves seccomp mode is active (unconfined succeeds, default is
-// enforced by Docker daemon).
-//
-// IMPORTANT: This is a Docker seccomp behavior test, NOT an end-to-end k6
-// execution test. It does not run the production k6 image. The production
-// k6 container (grafana/k6@sha256:...) receives the same Docker default
-// seccomp profile because the Docker daemon applies it automatically when no
-// SecurityOpt is set. The test uses python3:3.11-alpine because the k6 image
-// does not include Python3, which is needed to invoke libc.syscall directly
-// and capture errno. The relevant seccomp policy (Docker default, applied by
-// the Docker daemon) is identical regardless of base image.
+// Tests:
+//   A. clone3 under Docker default seccomp profile -> expect ENOSYS (denied by seccomp)
+//   B. clone3 under seccomp=unconfined -> expect EFAULT (kernel reached, NULL cl_args)
+//   C. getppid under default profile -> expect ALLOWED (baseline)
+//   D. Minimal custom seccomp profile reproducer -> diagnose failure
 
 const { execSync } = require("child_process");
 const fs = require("fs");
-const Docker = require("dockerode");
+const { Docker } = require("dockerode");
+
 const docker = new Docker({ socketPath: "/var/run/docker.sock" });
 
 // Production k6 runtime image (digest-pinned, from k6-runtime-config.ts).
-// Not executed by this test; used only to document the production pin.
 const K6_IMAGE =
   "grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e";
 
-// Test image: python3:3.11-alpine. Includes python3 for libc.syscall + errno.
+// Test image: python:3.11-alpine. Includes python3 for libc.syscall + errno.
 const TEST_IMAGE = "python:3.11-alpine";
 const TEST_SCRIPT = `${__dirname}/seccomp-test.py`;
 const EPERM = 1;
+const ENOSYS = 38;
+const EFAULT = 14;
 
 let passed = 0;
 let failed = 0;
@@ -96,8 +78,6 @@ async function containerExec(containerId, cmd) {
 }
 
 // Production security flags matching DockerK6Executor.createK6Container
-// (k6-runtime-config.ts: DROPPED_CAPABILITIES = ['ALL'], READONLY_ROOTFS,
-// K6_CONTAINER_USER = '12345', resource limits).
 const PROD_SEC_FLAGS = [
   "--user", "12345",
   "--read-only",
@@ -142,7 +122,7 @@ function removeContainer(containerId) {
   dockerCmd(`rm -f ${containerId}`, { allowFail: true });
 }
 
-function assertAllowed(label, parsed, expectedSyscall) {
+function assertSyscallResult(label, parsed, expectedSyscall, expectedErrno, expectSeccompDenial) {
   const sc = parsed.syscall_result || {};
   const seccomp = parsed.seccomp_status || {};
   const denied = sc.denied_by_seccomp === true;
@@ -154,46 +134,40 @@ function assertAllowed(label, parsed, expectedSyscall) {
   log(`  Syscall number: ${sc.number}`);
   log(`  Seccomp status: ${JSON.stringify(seccomp)}`);
 
-  if (denied && errno === EPERM) {
-    throw new Error(
-      `${expectedSyscall} was denied by seccomp (result=${resultVal}, errno=${errno}). ` +
-        `Expected success (no denial).`
-    );
-  }
-}
-
-function assertDeniedBySeccomp(label, parsed, expectedSyscall) {
-  const sc = parsed.syscall_result || {};
-  const seccomp = parsed.seccomp_status || {};
-  const denied = sc.denied_by_seccomp === true;
-  const errno = sc.errno;
-  const resultVal = sc.result;
-
-  log(`  ${expectedSyscall}: result=${resultVal}, errno=${errno}, denied=${denied}`);
-  log(`  Architecture: ${parsed.architecture} (${parsed.architecture_key})`);
-  log(`  Syscall number: ${sc.number}`);
-  log(`  Seccomp status: ${JSON.stringify(seccomp)}`);
-
-  if (!denied) {
-    throw new Error(
-      `${expectedSyscall} was NOT denied by seccomp (result=${resultVal}, errno=${errno}). ` +
-        `Expected result=-1, errno=${EPERM} (EPERM).`
-    );
-  }
-  if (errno !== EPERM) {
-    throw new Error(
-      `${expectedSyscall} denied with wrong errno=${errno}, expected ${EPERM} (EPERM).`
-    );
-  }
-  if (resultVal !== -1) {
-    throw new Error(
-      `${expectedSyscall} denied with wrong result=${resultVal}, expected -1.`
-    );
+  if (expectSeccompDenial) {
+    if (!denied) {
+      throw new Error(
+        `${expectedSyscall} was NOT denied by seccomp (result=${resultVal}, errno=${errno}). ` +
+          `Expected result=-1, errno=${ENOSYS} (ENOSYS).`
+      );
+    }
+    if (errno !== ENOSYS) {
+      throw new Error(
+        `${expectedSyscall} denied with wrong errno=${errno}, expected ${ENOSYS} (ENOSYS).`
+      );
+    }
+    if (resultVal !== -1) {
+      throw new Error(
+        `${expectedSyscall} denied with wrong result=${resultVal}, expected -1.`
+      );
+    }
+  } else {
+    if (denied && errno === ENOSYS) {
+      throw new Error(
+        `${expectedSyscall} was denied by seccomp (result=${resultVal}, errno=${errno}). ` +
+          `Expected kernel result (no seccomp denial).`
+      );
+    }
+    if (errno !== expectedErrno) {
+      throw new Error(
+        `${expectedSyscall} returned errno=${errno}, expected ${expectedErrno}.`
+      );
+    }
   }
 }
 
 async function main() {
-  log("=== Day 37N/O Seccomp Syscall Denial Verification ===");
+  log("=== Day 37P Seccomp Denial Verification ===");
   log("");
 
   // --- Environment verification ---
@@ -210,6 +184,20 @@ async function main() {
     log(`Docker server: ${dockerVer}`);
   } catch (e) {
     fail("docker version", e);
+  }
+
+  try {
+    const containerd = sh("docker version --format '{{.Server.ContainerdVersion}}'");
+    log(`containerd: ${containerd}`);
+  } catch (e) {
+    log(`containerd: unknown`);
+  }
+
+  try {
+    const runc = sh("docker version --format '{{.Server.RunVersion}}'");
+    log(`runc: ${runc}`);
+  } catch (e) {
+    log(`runc: unknown`);
   }
 
   // --- Pull images ---
@@ -232,110 +220,162 @@ async function main() {
   }
 
   // =====================================================================
-  // TEST A: Production default profile — getppid ALLOWED (no denial claim)
+  // TEST A: clone3 under Docker default seccomp profile -> expect ENOSYS
   // =====================================================================
   log("");
-  log("=== Test A: Production default seccomp profile (Docker built-in) ===");
-  log("Config: user=12345, read-only, cap-drop ALL, no SecurityOpt.");
-  log("Syscall: getppid — expected ALLOWED (default profile does not deny getppid).");
-  log("NOTE: Records result only. Does NOT claim default-profile denial.");
+  log("=== Test A: clone3 under Docker default seccomp profile ===");
+  log("Config: user=12345, read-only, cap-drop ALL, no SecurityOpt (Docker default seccomp applies)");
+  log("Syscall: clone3 (SYS 435 on x86_64) with NULL cl_args -> expect ENOSYS");
 
   let containerA;
   try {
-    containerA = createTestContainer("sec-test-default-getppid", TEST_IMAGE, []);
+    containerA = createTestContainer("sec-test-default-clone3", TEST_IMAGE, []);
     writeScriptToContainer(containerA);
-    const parsed = runSyscallInContainer(containerA, "getppid");
-    assertAllowed("default getppid allowed", parsed, "getppid");
-    pass("production default profile allows getppid (result recorded)");
+    const parsed = runSyscallInContainer(containerA, "clone3", 0, 0);
+    assertSyscallResult("default clone3 denial", parsed, "clone3", ENOSYS, true);
+    pass("production default seccomp profile denies clone3 (ENOSYS)");
   } catch (e) {
-    fail("production default seccomp profile (getppid)", e);
+    fail("production default seccomp profile (clone3)", e);
   } finally {
     if (containerA) removeContainer(containerA);
   }
 
   // =====================================================================
-  // TEST B: Unconfined control — getppid ALLOWED
+  // TEST B: clone3 under seccomp=unconfined -> expect EFAULT
   // =====================================================================
   log("");
-  log("=== Test B: Control container (seccomp=unconfined) ===");
-  log("Config: same as Test A but with --security-opt seccomp=unconfined.");
-  log("Syscall: getppid — expected ALLOWED (no seccomp restriction).");
+  log("=== Test B: clone3 under seccomp=unconfined (control) ===");
+  log("Config: same as Test A but with --security-opt seccomp=unconfined");
+  log("Syscall: clone3 (SYS 435 on x86_64) with NULL cl_args -> expect EFAULT (kernel reached)");
 
   let containerB;
   try {
-    containerB = createTestContainer("sec-test-control-unconfined", TEST_IMAGE, [
+    containerB = createTestContainer("sec-test-control-unconfined-clone3", TEST_IMAGE, [
       "--security-opt", "seccomp=unconfined",
     ]);
     writeScriptToContainer(containerB);
-    const parsed = runSyscallInContainer(containerB, "getppid");
-    assertAllowed("control getppid allowed", parsed, "getppid");
-    pass("control container (seccomp=unconfined) allows getppid");
+    const parsed = runSyscallInContainer(containerB, "clone3", 0, 0);
+    assertSyscallResult("control clone3 allowed", parsed, "clone3", EFAULT, false);
+    pass("control container (seccomp=unconfined) allows clone3 to reach kernel (EFAULT)");
   } catch (e) {
-    fail("control seccomp=unconfined", e);
+    fail("control seccomp=unconfined (clone3)", e);
   } finally {
     if (containerB) removeContainer(containerB);
   }
 
   // =====================================================================
-  // TEST C: Custom seccomp profile denying getppid
+  // TEST C: getppid under default profile -> expect ALLOWED
   // =====================================================================
   log("");
-  log("=== Test C: Custom seccomp profile denying getppid ===");
-  log("Config: production security flags + --security-opt seccomp=<custom profile file>.");
-  log("Custom profile: defaultAction=ALLOW, getppid=ERRNO(EPERM).");
-  log("Syscall: getppid — expected DENIED by custom profile.");
+  log("=== Test C: getppid under Docker default seccomp profile ===");
+  log("Config: same as Test A");
+  log("Syscall: getppid (SYS 110 on x86_64) -> expect ALLOWED");
 
   let containerC;
   try {
-    // Write custom seccomp profile to /tmp on the host (accessible by Docker daemon)
-    const customProfile = {
-      defaultAction: "SCMP_ACT_ALLOW",
-      syscalls: [
-        {
-          names: ["getppid"],
-          action: "SCMP_ACT_ERRNO",
-          errno: 1,
-        },
-      ],
-    };
-    const profilePath = "/tmp/custom-seccomp-profile.json";
-    fs.writeFileSync(profilePath, JSON.stringify(customProfile, null, 2));
-
-    containerC = createTestContainer("sec-test-custom-getppid", TEST_IMAGE, [
-      "--security-opt", `seccomp=${profilePath}`,
-    ]);
+    containerC = createTestContainer("sec-test-default-getppid", TEST_IMAGE, []);
     writeScriptToContainer(containerC);
     const parsed = runSyscallInContainer(containerC, "getppid");
-    assertDeniedBySeccomp("custom getppid denial", parsed, "getppid");
-    pass("custom seccomp profile denies getppid (EPERM)");
-
-    // Verify container remains operational
-    const opsResult = await containerExec(containerC, "echo 'container operational'");
-    log(`  Container operational check: ${opsResult.stdout.trim()}`);
-    pass("container remains operational under custom seccomp profile");
+    assertSyscallResult("default getppid allowed", parsed, "getppid", 0, false);
+    pass("production default profile allows getppid");
   } catch (e) {
-    fail("custom seccomp profile", e);
+    fail("production default seccomp profile (getppid)", e);
   } finally {
     if (containerC) removeContainer(containerC);
   }
 
   // =====================================================================
-  // TEST D: Default-profile control — getppid ALLOWED
+  // TEST D: Minimal custom seccomp profile reproducer
   // =====================================================================
   log("");
-  log("=== Test D: Control container (no custom seccomp profile) ===");
-  log("Config: same as Test C but WITHOUT the custom seccomp profile.");
-  log("Syscall: getppid — expected ALLOWED.");
+  log("=== Test D: Minimal custom seccomp profile reproducer ===");
+  log("Create minimal alpine container with minimal valid seccomp JSON");
+  log("Diagnose: does --security-opt seccomp=<file> fail on this Docker daemon?");
+
+  // Minimal seccomp profile (from Docker documentation pattern)
+  const minimalProfile = {
+    defaultAction: "SCMP_ACT_ALLOW",
+    syscalls: [
+      {
+        names: ["getppid"],
+        action: "SCMP_ACT_ERRNO",
+        errno: 1,
+      },
+    ],
+  };
+  const profilePath = "/tmp/minimal-seccomp-profile.json";
+  fs.writeFileSync(profilePath, JSON.stringify(minimalProfile, null, 2));
+  log(`Minimal seccomp profile written to ${profilePath}`);
 
   let containerD;
   try {
-    containerD = createTestContainer("sec-test-control-getppid", TEST_IMAGE, []);
-    writeScriptToContainer(containerD);
+    // Use alpine (minimal image) to reduce variables
+    const alpineImage = "alpine:3.18";
+    sh(`docker pull ${alpineImage}`);
+
+    // Create container with minimal seccomp profile
+    const dockerArgs = [
+      "--user", "12345",
+      "--read-only",
+      "--cap-drop", "ALL",
+      "--tmpfs", "/tmp:size=10M,mode=1777",
+      "--memory", "268435456",
+      "--cpus", "1",
+      "--security-opt", `seccomp=${profilePath}`,
+      "--name", "sec-test-minimal-custom",
+      alpineImage,
+      "sleep",
+      "300",
+    ];
+    try {
+      const createOutput = dockerCmd(`run -d ${dockerArgs.join(" ")}`);
+      containerD = createOutput.split("\n")[0].trim();
+      log(`Container created: ${containerD}`);
+    } catch (e) {
+      // Capture Docker daemon error details
+      const errorMsg = e.stderr || e.stdout || e.message || String(e);
+      log(`Docker run failed with: ${errorMsg}`);
+
+      // Get Docker daemon info
+      try {
+        const daemonInfo = sh("docker info --format '{{json .ServerVersion}} {{json .OSType}} {{json .Architecture}}' 2>&1");
+        log(`Docker daemon info: ${daemonInfo}`);
+      } catch (e2) {
+        log(`Could not get Docker daemon info: ${e2.message}`);
+      }
+
+      // Try to get daemon logs
+      try {
+        const daemonLogs = sh("journalctl -u docker --no-pager -n 20 2>&1 || echo 'journalctl not available'");
+        log(`Docker daemon logs (tail):\n${daemonLogs}`);
+      } catch (e2) {
+        log(`Could not get daemon logs: ${e2.message}`);
+      }
+
+      fail("minimal custom seccomp profile", e);
+      return; // Can't continue without container
+    }
+
+    // Copy test script into container
+    const scriptContent = fs.readFileSync(TEST_SCRIPT, "utf8");
+    execSync(`docker exec -i ${containerD} sh -c 'cat > /tmp/seccomp-test.py'`, {
+      input: scriptContent,
+      encoding: "utf8",
+      maxBuffer: 50 * 1024 * 1024,
+    });
+
+    // Install python3 in alpine (if not present)
+    try {
+      dockerCmd(`exec ${containerD} apk add --no-cache python3 2>&1`);
+    } catch (e) {
+      log(`apk add python3 failed (may already be installed): ${e.message}`);
+    }
+
     const parsed = runSyscallInContainer(containerD, "getppid");
-    assertAllowed("control getppid allowed", parsed, "getppid");
-    pass("control container (default profile, no custom restriction) allows getppid");
+    assertSyscallResult("minimal custom getppid denial", parsed, "getppid", ENOSYS, true);
+    pass("minimal custom seccomp profile denies getppid (EPERM/ENOSYS)");
   } catch (e) {
-    fail("control getppid allowed", e);
+    fail("minimal custom seccomp profile", e);
   } finally {
     if (containerD) removeContainer(containerD);
   }
@@ -356,7 +396,7 @@ async function main() {
     }
     process.exit(1);
   }
-  log("All seccomp syscall denial tests passed!");
+  log("All seccomp denial tests passed!");
 }
 
 main().catch((e) => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Day 37N/O — Seccomp syscall denial test (runs inside a test container).
+Day 37P — Seccomp syscall denial test (runs inside a test container).
 
 Tests specific syscalls under a seccomp policy and reports the result,
 errno, and /proc/self/status seccomp fields as JSON on stdout.
@@ -12,8 +12,8 @@ Usage:
     python3 seccomp-test.py <syscall_name> [arg1] [arg2] ...
 
 Examples:
+    python3 seccomp-test.py clone3 0 0
     python3 seccomp-test.py getppid
-    python3 seccomp-test.py getpid
 """
 
 import ctypes
@@ -24,15 +24,19 @@ import sys
 
 # errno values
 EPERM = 1
+ENOSYS = 38
+EFAULT = 14
 
 # Architecture -> syscall name -> number mappings (Linux)
 # Only architectures supported by GitHub Actions ubuntu-latest runners.
 ARCH_SYSCALL_MAP = {
     "x86_64": {
+        "clone3": 435,
         "getppid": 110,
         "getpid": 39,
     },
     "aarch64": {
+        "clone3": 270,
         "getppid": 1104,
         "getpid": 172,
     },
@@ -83,9 +87,6 @@ def find_libc():
 
 libc = ctypes.CDLL(find_libc())
 libc.syscall.restype = ctypes.c_long
-# Do not set argtypes for variadic syscall - ctypes will pass through
-# whatever arguments are provided. This is required for syscalls with
-# variable argument counts.
 
 
 def get_errno():
@@ -119,7 +120,7 @@ def test_syscall(name, number, args):
         "number": number,
         "result": int(result),
         "errno": errno,
-        "denied_by_seccomp": errno == EPERM and result == -1,
+        "denied_by_seccomp": errno == ENOSYS and result == -1,
     }
 
 
