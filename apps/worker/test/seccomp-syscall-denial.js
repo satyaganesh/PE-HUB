@@ -38,7 +38,7 @@ const K6_IMAGE =
   "grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e";
 
 // Test image: python3:3.11-alpine. Includes python3 for libc.syscall + errno.
-const TEST_IMAGE = "python3:3.11-alpine";
+const TEST_IMAGE = "python:3.11-alpine";
 const TEST_SCRIPT = `${__dirname}/seccomp-test.py`;
 const CUSTOM_PROFILE = `${__dirname}/custom-seccomp-profile.json`;
 const EPERM = 1;

@@ -336,8 +336,8 @@ jobs:
 
       - name: Pull test image
         run: |
-          echo "Pulling python3:3.11-alpine test image..."
-          docker pull python3:3.11-alpine
+          echo "Pulling python:3.11-alpine test image..."
+          docker pull python:3.11-alpine
 
       - name: Verify kernel and Docker versions
         run: |
