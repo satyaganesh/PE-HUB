@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { TenantAuthorizationService } from '../tenant/tenant-authorization.service';
 import { StorageService } from '../storage/storage.service';
@@ -213,6 +213,49 @@ export class ExecutionService {
     await this.tenant.authorizeProject(userId, execution.projectId);
 
     return execution;
+  }
+
+  async listExecutions(userId: string, query: { projectId?: string; status?: string[]; page?: number; limit?: number; sortBy?: string; sortOrder?: 'asc' | 'desc' }) {
+    const { projectId, status, page = 1, limit = 20, sortBy = 'submittedAt', sortOrder = 'desc' } = query;
+
+    // Build where clause with tenant-scoped project filter
+    const where: any = {};
+    if (projectId) {
+      // Verify user is a member of the project's organization
+      const project = await this.prisma.project.findUnique({ where: { id: projectId } });
+      if (!project) throw new NotFoundException('Project not found');
+      const membership = await this.prisma.membership.findUnique({ where: { userId_organizationId: { userId, organizationId: project.organizationId } } });
+      if (!membership) throw new ForbiddenException('Not a member of project organization');
+      where.projectId = projectId;
+    } else {
+      // No project filter: only return executions from organizations the user is a member of
+      const memberships = await this.prisma.membership.findMany({ where: { userId }, select: { organizationId: true } });
+      if (memberships.length === 0) {
+        return { data: [], meta: { total: 0, page, limit, totalPages: 0 } };
+      }
+      where.organizationId = { in: memberships.map((m) => m.organizationId) };
+    }
+
+    if (status && status.length > 0) {
+      where.status = { in: status };
+    }
+
+    const [executions, total] = await this.prisma.$transaction([
+      this.prisma.execution.findMany({
+        where,
+        orderBy: { [sortBy]: sortOrder },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      this.prisma.execution.count({ where }),
+    ]);
+
+    const totalPages = Math.ceil(total / limit);
+
+    return {
+      data: executions,
+      meta: { total, page, limit, totalPages },
+    };
   }
 
   /**
