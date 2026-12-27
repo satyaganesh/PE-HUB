@@ -127,6 +127,8 @@ async function main() {
     // Start an approved target (nginx) on the execution network
     let targetContainer;
     try {
+      // Pull the image first (docker.createContainer doesn't pull)
+      try { await docker.pull('nginx:alpine'); } catch { /* pull may already be done */ }
       targetContainer = await docker.createContainer({
         Image: 'nginx:alpine',
         HostConfig: { NetworkMode: boundary.networkName },
