@@ -44,11 +44,12 @@ function dockerCmd(args, opts = {}) {
 
 async function containerExec(containerId, cmd, opts = {}) {
   const container = docker.getContainer(containerId);
-  const stream = await container.exec({
+  const exec = await container.exec({
     Cmd: ['sh', '-c', cmd],
     AttachStdout: true,
     AttachStderr: true,
   });
+  const stream = await exec.start();
   return new Promise((resolve, reject) => {
     let stdout = '';
     let stderr = '';
