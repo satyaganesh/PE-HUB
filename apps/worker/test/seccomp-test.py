@@ -83,7 +83,9 @@ def find_libc():
 
 libc = ctypes.CDLL(find_libc())
 libc.syscall.restype = ctypes.c_long
-libc.syscall.argtypes = [ctypes.c_long] + [ctypes.c_long] * 6
+# Do not set argtypes for variadic syscall - ctypes will pass through
+# whatever arguments are provided. This is required for syscalls with
+# variable argument counts.
 
 
 def get_errno():
