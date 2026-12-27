@@ -126,7 +126,7 @@ function createTestContainer(containerName, image, extraDockerArgs = []) {
 
 function writeScriptToContainer(containerId) {
   const scriptContent = fs.readFileSync(TEST_SCRIPT, "utf8");
-  execSync(`docker exec ${containerId} sh -c 'cat > /tmp/seccomp-test.py'`, {
+  execSync(`docker exec -i ${containerId} sh -c 'cat > /tmp/seccomp-test.py'`, {
     input: scriptContent,
     encoding: "utf8",
     maxBuffer: 50 * 1024 * 1024,
