@@ -65,7 +65,6 @@ class SockFilter(ctypes.Structure):
 
 
 class SockFprog(ctypes.Structure):
-    _pack_ = 1  # No padding between fields
     _fields_ = [
         ("len", ctypes.c_ushort),
         ("filter", ctypes.POINTER(SockFilter)),
