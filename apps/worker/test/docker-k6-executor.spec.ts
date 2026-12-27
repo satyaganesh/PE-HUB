@@ -259,7 +259,7 @@ describe('DockerK6Executor', () => {
       expect(cfg.HostConfig.ReadonlyRootfs).toBe(true);
       expect(cfg.HostConfig.CapDrop).toContain('ALL');
       expect(cfg.User).toBe(K6_CONTAINER_USER);
-      expect(cfg.HostConfig.NetworkMode).toBe(EXECUTION_NETWORK);
+      expect(cfg.HostConfig.NetworkMode).toBe('test-net');
       expect(cfg.HostConfig.Tmpfs[RUNTIME_SCRIPT_DIR]).toContain(RUNTIME_SCRIPT_SIZE);
       expect(cfg.HostConfig.Tmpfs[RUNTIME_OUTPUT_DIR]).toBeDefined();
       expect(cfg.HostConfig.Memory).toBeGreaterThan(0);

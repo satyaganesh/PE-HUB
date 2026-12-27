@@ -192,16 +192,34 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
       });
       return this.failResult('network_enforcement_failed', `Network boundary creation failed: ${networkBoundary.error}`);
     }
-    this.logger.log('Execution network boundary created', { executionId, network: networkBoundary.networkName });
+    const networkName = networkBoundary.networkName;
+    if (!networkName) {
+      this.logger.error('Network enforcement setup failed - no network name', {
+        executionId,
+      });
+      return this.failResult('network_enforcement_failed', 'Network boundary creation failed: no network name');
+    }
 
-    // Start egress proxy for destination-aware network enforcement
+    // Start egress proxy on the execution-specific internal network
     let proxyContainer: Docker.Container | undefined;
     const proxyName = `egress-proxy-${executionId}`;
     try {
-      proxyContainer = await this.createProxyContainer(executionId, approvedDestinations);
+      proxyContainer = await this.createProxyContainer(executionId, approvedDestinations, networkName);
       this.activeContainers.set(`proxy-${executionId}`, proxyContainer);
       await proxyContainer.start();
       this.logger.log('Egress proxy started', { executionId, proxyName });
+
+      // Connect proxy to default bridge for outbound access (proxy needs external reachability)
+      try {
+        const bridge = this.docker.getNetwork('bridge');
+        await bridge.connect({ Container: proxyContainer.id });
+        this.logger.log('Proxy connected to default bridge for outbound access', { executionId });
+      } catch (bridgeErr) {
+        this.logger.warn('Could not connect proxy to default bridge - proxy may lack outbound access', {
+          executionId,
+          error: String(bridgeErr),
+        });
+      }
     } catch (proxyErr) {
       this.logger.error('Egress proxy startup failed - execution rejected', {
         executionId,
@@ -216,7 +234,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     let container: Docker.Container | undefined;
     const startedAt = new Date();
     try {
-      container = await this.createK6Container(instrumentedScript, executionId);
+      container = await this.createK6Container(instrumentedScript, executionId, networkName);
       this.activeContainers.set(executionId, container);
       try {
         await container.start();
@@ -237,7 +255,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
            });
           this.activeContainers.delete(executionId);
           try { await container.remove({ force: true }); } catch { /* best effort */ }
-          container = await this.createK6Container(instrumentedScript, executionId, false);
+          container = await this.createK6Container(instrumentedScript, executionId, networkName, false);
           this.activeContainers.set(executionId, container);
           await container.start();
         } else {
@@ -481,6 +499,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
   private async createK6Container(
     script: string,
     executionId: string,
+    networkName: string,
     useSeccomp = true,
   ): Promise<Docker.Container> {
     const config = {
@@ -491,7 +510,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
       WorkingDir: RUNTIME_SCRIPT_DIR,
       Tty: false,
       HostConfig: {
-        NetworkMode: EXECUTION_NETWORK,
+        NetworkMode: networkName,
         ReadonlyRootfs: READONLY_ROOTFS,
         Tmpfs: {
           [RUNTIME_SCRIPT_DIR]: `size=${RUNTIME_SCRIPT_SIZE},mode=1777`,
@@ -532,18 +551,18 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
               error: (err as Error).message,
             });
             throw err;
-          }
-         this.logger.warn('seccomp profile unavailable, development fallback to no seccomp', {
-           executionId,
-           error: (err as Error).message,
-         });
-         const fallback = {
-           ...config,
-           HostConfig: { ...(config.HostConfig as object) },
-         } as Docker.ContainerCreateOptions;
-         delete (fallback.HostConfig as Record<string, unknown>).SecurityOpt;
-         return await this.docker.createContainer(fallback);
-       }
+           }
+          this.logger.warn('seccomp profile unavailable, development fallback to no seccomp', {
+            executionId,
+            error: (err as Error).message,
+          });
+          const fallback = {
+            ...config,
+            HostConfig: { ...(config.HostConfig as object) },
+          } as Docker.ContainerCreateOptions;
+          delete (fallback.HostConfig as Record<string, unknown>).SecurityOpt;
+          return await this.docker.createContainer(fallback);
+        }
       throw err;
     }
   }
@@ -551,6 +570,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
   private async createProxyContainer(
     executionId: string,
     approvedDestinations: string[],
+    networkName: string,
   ): Promise<Docker.Container> {
     const proxyConfig = {
       Image: EGRESS_PROXY_IMAGE,
@@ -564,7 +584,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
         `PROXY_PORT=${EGRESS_PROXY_PORT}`,
       ],
       HostConfig: {
-        NetworkMode: EXECUTION_NETWORK,
+        NetworkMode: networkName,
         ReadonlyRootfs: true,
         Tmpfs: { '/tmp': 'size=10M,mode=1777' },
         CapDrop: ['ALL'],
