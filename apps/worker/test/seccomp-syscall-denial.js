@@ -28,8 +28,7 @@
 
 const { execSync } = require("child_process");
 const fs = require("fs");
-const { Docker } = require("dockerode");
-
+const Docker = require("dockerode");
 const docker = new Docker({ socketPath: "/var/run/docker.sock" });
 
 // Production k6 runtime image (digest-pinned, from k6-runtime-config.ts).
