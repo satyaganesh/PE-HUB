@@ -249,10 +249,6 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install worker dependencies
-        working-directory: apps/worker
-        run: npm ci
-
       - name: Prisma generate
         working-directory: apps/api
         env:
