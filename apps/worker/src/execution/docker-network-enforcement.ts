@@ -32,14 +32,13 @@ export class DockerNetworkEnforcement {
           'pe-hub.networkType': 'execution-internal',
         },
       });
-      const info = await network.inspect();
-      this.logger.log(`Created internal execution network: ${networkName} (${info.Id})`);
-      return { success: true, networkName, networkId: info.Id };
+      this.logger.log(`Created internal execution network: ${networkName} (${network.id})`);
+      return { success: true, networkName, networkId: network.id };
     } catch (err) {
       // Network might already exist
       try {
-        const existing = await this.docker.getNetwork(networkName).inspect();
-        return { success: true, networkName, networkId: existing.Id };
+        const existing = await this.docker.getNetwork(networkName);
+        return { success: true, networkName, networkId: existing.id };
       } catch {
         return { success: false, error: `Failed to create execution network: ${String(err)}` };
       }
@@ -60,8 +59,9 @@ export class DockerNetworkEnforcement {
   async verifyNetworkIsolation(executionId: string): Promise<boolean> {
     const networkName = `pehub-exec-${executionId}`;
     try {
-      const network = await this.docker.getNetwork(networkName).inspect();
-      return network.Internal === true;
+      const network = this.docker.getNetwork(networkName);
+      const info = await network.inspect();
+      return info.Internal === true;
     } catch {
       return false;
     }
