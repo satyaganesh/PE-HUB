@@ -22,7 +22,6 @@ PR_SET_SECCOMP = 22
 SECCOMP_MODE_FILTER = 2
 SECCOMP_RET_ALLOW = 0x7FFF0000
 SECCOMP_RET_ERRNO = 0x00050000
-SECCOMP_RET_KILL = 0x00000000
 
 # BPF instruction classes
 BPF_LD = 0x00
@@ -33,8 +32,9 @@ BPF_ABS = 0x20
 BPF_JEQ = 0x10
 BPF_K = 0x00
 
-# getppid syscall number on x86_64
+# Syscall numbers on x86_64
 SYS_getppid = 110
+SYS_prctl = 157
 
 
 def find_libc():
@@ -52,6 +52,7 @@ def find_libc():
 
 
 libc = ctypes.CDLL(find_libc())
+libc.syscall.restype = ctypes.c_long
 
 
 class SockFilter(ctypes.Structure):
@@ -83,22 +84,23 @@ def read_seccomp_status():
     return info
 
 
+def get_errno():
+    errno_loc = libc.__errno_location
+    errno_loc.restype = ctypes.POINTER(ctypes.c_int)
+    return errno_loc.contents.value
+
+
 def main():
-    libc.syscall.restype = ctypes.c_long
-
-    # Define prctl
-    prctl = libc.prctl
-    prctl.restype = ctypes.c_int
-
     # Step 1: Enable no_new_privs (required for unprivileged seccomp filter)
-    ret = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    ret = libc.syscall(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
     if ret != 0:
-        print(json.dumps({"error": f"prctl(NO_NEW_PRIVS) failed: {ret}", "errno": ctypes.get_errno()}))
+        errno = get_errno()
+        print(json.dumps({"error": f"prctl(NO_NEW_PRIVS) failed: {ret}", "errno": errno}))
         sys.exit(1)
 
     # Step 2: Create BPF filter program that denies getppid
     # Instructions:
-    # 0: Load syscall number from offset 0
+    # 0: Load syscall number from offset 0 in seccomp_data
     # 1: If syscall == 110 (getppid), jump to instruction 2, else instruction 3
     # 2: Return SECCOMP_RET_ERRNO | EPERM
     # 3: Return SECCOMP_RET_ALLOW
@@ -106,11 +108,11 @@ def main():
     filters[0].code = BPF_LD | BPF_W | BPF_ABS
     filters[0].jt = 0
     filters[0].jf = 0
-    filters[0].k = 0  # offset 0 in seccomp_data
+    filters[0].k = 0
 
     filters[1].code = BPF_JMP | BPF_JEQ | BPF_K
-    filters[1].jt = 1  # jump to instruction 2
-    filters[1].jf = 0  # fall through to instruction 3
+    filters[1].jt = 1
+    filters[1].jf = 0
     filters[1].k = SYS_getppid
 
     filters[2].code = BPF_RET | BPF_K
@@ -128,17 +130,15 @@ def main():
     prog.len = 4
     prog.filter = filters
 
-    ret = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(prog))
+    ret = libc.syscall(SYS_prctl, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.byref(prog), 0, 0)
     if ret != 0:
-        print(json.dumps({"error": f"prctl(SECCOMP) failed: {ret}", "errno": ctypes.get_errno()}))
+        errno = get_errno()
+        print(json.dumps({"error": f"prctl(SECCOMP) failed: {ret}", "errno": errno}))
         sys.exit(1)
 
     # Step 4: Test getppid
     result = libc.syscall(SYS_getppid)
-    # Get errno via __errno_location
-    errno_loc = libc.__errno_location
-    errno_loc.restype = ctypes.POINTER(ctypes.c_int)
-    errno = errno_loc.contents.value
+    errno = get_errno()
 
     output = {
         "architecture": os.uname().machine,
