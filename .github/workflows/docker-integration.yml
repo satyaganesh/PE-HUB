@@ -350,8 +350,8 @@ jobs:
       - name: Run seccomp syscall denial tests
         working-directory: apps/worker
         run: |
-          set -o pipefail
           node test/seccomp-syscall-denial.js 2>&1 | tee /tmp/seccomp-test-output.txt
+          exit ${PIPESTATUS[0]}
 
       - name: Print kernel/Docker evidence
         if: always()
