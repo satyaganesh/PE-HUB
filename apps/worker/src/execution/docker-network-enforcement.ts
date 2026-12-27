@@ -11,8 +11,14 @@ export interface DockerNetworkBoundary {
 @Injectable()
 export class DockerNetworkEnforcement {
   private readonly logger = new Logger(DockerNetworkEnforcement.name);
+  private readonly docker: Docker;
 
-  constructor(private readonly docker: Docker) {}
+  constructor() {
+    const dockerSocket = process.platform === 'win32'
+      ? '\\\\.\\pipe\\dockerDesktopLinuxEngine'
+      : '/var/run/docker.sock';
+    this.docker = new Docker({ socketPath: dockerSocket });
+  }
 
   async createExecutionNetwork(executionId: string): Promise<DockerNetworkBoundary> {
     const networkName = `pehub-exec-${executionId}`;
