@@ -281,24 +281,31 @@ async function main() {
   // =====================================================================
   log("");
   log("=== Test C: Custom seccomp profile denying getppid ===");
-  log("Config: production security flags + --security-opt seccomp=unconfined.");
-  log("Applies seccomp BPF filter inside container via prctl (denies getppid).");
+  log("Config: production security flags + --security-opt seccomp=<custom profile file>.");
+  log("Custom profile: defaultAction=ALLOW, getppid=ERRNO(EPERM).");
   log("Syscall: getppid — expected DENIED by custom profile.");
 
   let containerC;
   try {
+    // Write custom seccomp profile to /tmp on the host (accessible by Docker daemon)
+    const customProfile = {
+      defaultAction: "SCMP_ACT_ALLOW",
+      syscalls: [
+        {
+          names: ["getppid"],
+          action: "SCMP_ACT_ERRNO",
+          errno: 1,
+        },
+      ],
+    };
+    const profilePath = "/tmp/custom-seccomp-profile.json";
+    fs.writeFileSync(profilePath, JSON.stringify(customProfile, null, 2));
+
     containerC = createTestContainer("sec-test-custom-getppid", TEST_IMAGE, [
-      "--security-opt", "seccomp=unconfined",
+      "--security-opt", `seccomp=${profilePath}`,
     ]);
-    // Copy the seccomp-apply-test.py script into the container's tmpfs
-    const applyScript = fs.readFileSync(`${__dirname}/seccomp-apply-test.py`, "utf8");
-    execSync(`docker exec -i ${containerC} sh -c 'cat > /tmp/seccomp-apply-test.py'`, {
-      input: applyScript,
-      encoding: "utf8",
-      maxBuffer: 50 * 1024 * 1024,
-    });
-    const result = dockerCmd(`exec ${containerC} python3 /tmp/seccomp-apply-test.py`);
-    const parsed = JSON.parse(result);
+    writeScriptToContainer(containerC);
+    const parsed = runSyscallInContainer(containerC, "getppid");
     assertDeniedBySeccomp("custom getppid denial", parsed, "getppid");
     pass("custom seccomp profile denies getppid (EPERM)");
 
