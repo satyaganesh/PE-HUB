@@ -86,9 +86,9 @@ def read_seccomp_status():
 
 
 def get_errno():
-    errno_loc = libc.__errno_location
-    errno_loc.restype = ctypes.POINTER(ctypes.c_int)
-    return errno_loc.contents.value
+    fn = libc.__errno_location
+    fn.restype = ctypes.POINTER(ctypes.c_int)
+    return fn().contents.value
 
 
 def main():
