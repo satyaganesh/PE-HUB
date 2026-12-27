@@ -39,7 +39,7 @@ const K6_IMAGE =
 // Test image: python3:3.11-alpine. Includes python3 for libc.syscall + errno.
 const TEST_IMAGE = "python:3.11-alpine";
 const TEST_SCRIPT = `${__dirname}/seccomp-test.py`;
-const CUSTOM_PROFILE = `${__dirname}/custom-seccomp-profile.json`;
+const CUSTOM_PROFILE = "/tmp/custom-seccomp-profile.json";
 const EPERM = 1;
 
 let passed = 0;
