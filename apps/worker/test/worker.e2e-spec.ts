@@ -668,7 +668,7 @@ describe('Execution worker (e2e)', () => {
       expect(row!.status).toBe('FAILED');
       expect(row!.failureCode).toBe('snapshot_integrity_check_failed');
       expect(row!.workerId).toBeNull();
-      expect(health.getHealth().activeExecutions).toBe(0);
+      await waitFor(() => health.getHealth().activeExecutions === 0, 5000);
       await worker.stop();
       await startPromise;
     });
