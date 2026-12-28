@@ -242,7 +242,8 @@ describe('Execution worker (e2e)', () => {
     const health = new WorkerHealth(workerId);
     const prep = new ExecutionPreparationService();
     const executor = overrides.executor ?? createMockExecutor();
-    const worker = new WorkerService(prismaSvc, queueSvc, overrides.storage ?? storageSvc, config, health, prep, executor);
+    const reconciliation = { reconcile: async () => ({ resourcesDiscovered: 0, activePreserved: 0, terminalCleaned: 0, unknownQuarantined: 0, cleanupFailures: 0, durationMs: 0 }), interval: 60_000 } as any;
+    const worker = new WorkerService(prismaSvc, queueSvc, overrides.storage ?? storageSvc, config, health, prep, executor, reconciliation);
     workers.push(worker);
     return { workerId, config, health, worker, executor };
   }
@@ -667,7 +668,7 @@ describe('Execution worker (e2e)', () => {
       expect(row!.status).toBe('FAILED');
       expect(row!.failureCode).toBe('snapshot_integrity_check_failed');
       expect(row!.workerId).toBeNull();
-      expect(health.getHealth().activeExecutions).toBe(0);
+      await waitFor(() => health.getHealth().activeExecutions === 0, 5000);
       await worker.stop();
       await startPromise;
     });

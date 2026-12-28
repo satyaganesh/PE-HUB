@@ -128,7 +128,7 @@ export class DockerK6Executor implements Executor {
     }
   }
 
-  async run(executionId: string, snapshot: unknown): Promise<ExecutionResult> {
+  async run(executionId: string, snapshot: unknown, attemptNumber: number = 1): Promise<ExecutionResult> {
     const s = snapshot as RuntimeSnapshot;
     const script = s.script?.content as string | undefined;
     if (!script || typeof script !== 'string') {
@@ -184,7 +184,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     await this.ensureNetwork();
 
     // Create execution-specific Docker internal network for egress enforcement
-    const networkBoundary = await this.networkEnforcement.createExecutionNetwork(executionId);
+    const networkBoundary = await this.networkEnforcement.createExecutionNetwork(executionId, attemptNumber);
     if (!networkBoundary.success) {
       this.logger.error('Network enforcement setup failed - execution rejected', {
         executionId,
@@ -204,7 +204,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     let proxyContainer: Docker.Container | undefined;
     const proxyName = `egress-proxy-${executionId}`;
     try {
-      proxyContainer = await this.createProxyContainer(executionId, approvedDestinations, networkName);
+      proxyContainer = await this.createProxyContainer(executionId, approvedDestinations, networkName, attemptNumber);
       this.activeContainers.set(`proxy-${executionId}`, proxyContainer);
       await proxyContainer.start();
       this.logger.log('Egress proxy started', { executionId, proxyName });
@@ -234,7 +234,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     let container: Docker.Container | undefined;
     const startedAt = new Date();
     try {
-      container = await this.createK6Container(instrumentedScript, executionId, networkName);
+      container = await this.createK6Container(instrumentedScript, executionId, networkName, true, attemptNumber);
       this.activeContainers.set(executionId, container);
       try {
         await container.start();
@@ -255,7 +255,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
            });
           this.activeContainers.delete(executionId);
           try { await container.remove({ force: true }); } catch { /* best effort */ }
-          container = await this.createK6Container(instrumentedScript, executionId, networkName, false);
+          container = await this.createK6Container(instrumentedScript, executionId, networkName, false, attemptNumber);
           this.activeContainers.set(executionId, container);
           await container.start();
         } else {
@@ -375,7 +375,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
   }
 
   private async stopContainer(container: Docker.Container, executionId: string): Promise<TerminationResult> {
-    let terminationOutcome: TerminationOutcome = 'UNKNOWN';
+    let terminationOutcome: TerminationOutcome;
     let cleanupError: string | undefined;
 
     // 1. Request graceful termination with bounded timeout.
@@ -501,6 +501,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     executionId: string,
     networkName: string,
     useSeccomp = true,
+    attemptNumber: number = 1,
   ): Promise<Docker.Container> {
     const config = {
       Image: K6_RUNTIME_IMAGE,
@@ -535,6 +536,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
       Labels: {
         'pe-hub.executionId': executionId,
         'pe-hub.executor': K6_EXECUTOR_TYPE,
+        'pe-hub.attemptNumber': String(attemptNumber),
       },
     } as Docker.ContainerCreateOptions;
     try {
@@ -571,6 +573,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     executionId: string,
     approvedDestinations: string[],
     networkName: string,
+    attemptNumber: number = 1,
   ): Promise<Docker.Container> {
     const proxyConfig = {
       Image: EGRESS_PROXY_IMAGE,
@@ -597,6 +600,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
       Labels: {
         'pe-hub.executionId': executionId,
         'pe-hub.component': 'egress-proxy',
+        'pe-hub.attemptNumber': String(attemptNumber),
       },
     } as Docker.ContainerCreateOptions;
 
@@ -625,8 +629,8 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     // and decoded into RUNTIME_SCRIPT_DIR (a writable tmpfs) by an exec, then
     // k6 runs from that path. No host bind mount is used and the read-only
     // rootfs is preserved.
-    let exitCode: number | null = null;
-    let timedOut = false;
+    let exitCode: number | null;
+    let timedOut: boolean;
 
     const scriptB64 = Buffer.from(script, 'utf8').toString('base64');
     const writeCmd = ['/bin/sh', '-c', `echo '${scriptB64}' | base64 -d > ${RUNTIME_SCRIPT_DIR}/script.js`];
@@ -654,7 +658,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     // version/stream routing it may arrive on stdout or stderr, so search both.
     const summarySource = stdoutText + '\n' + stderrText;
 
-    let summary: unknown | null = null;
+    let summary: unknown | null;
     const summaryMarker = summaryMarkerParam ?? DockerK6Executor.SUMMARY_MARKER;
     // Check for duplicate markers (spoofing detection)
     const markerCount = (summarySource.match(new RegExp(summaryMarker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')) || []).length;
@@ -826,7 +830,6 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     for (const c of chunks) {
       if (total + c.length > MAX_CAPTURED_OUTPUT_BYTES) {
         kept.push(c.subarray(0, MAX_CAPTURED_OUTPUT_BYTES - total));
-        total = MAX_CAPTURED_OUTPUT_BYTES;
         break;
       }
       kept.push(c);

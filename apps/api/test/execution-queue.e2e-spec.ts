@@ -1065,6 +1065,248 @@ describe('Execution queue foundation (e2e)', () => {
     });
   });
 
+  describe('21. Terminal transition event atomicity', () => {
+    async function blockEventInserts(): Promise<void> {
+      await prisma.$executeRawUnsafe(
+        'ALTER TABLE "ExecutionEvent" ADD CONSTRAINT event_atomicity_test_check CHECK (false) NOT VALID',
+      );
+    }
+
+    async function unblockEventInserts(): Promise<void> {
+      try {
+        await prisma.$executeRawUnsafe(
+          'ALTER TABLE "ExecutionEvent" DROP CONSTRAINT event_atomicity_test_check',
+        );
+      } catch {
+        // Constraint may already be gone
+      }
+    }
+
+    async function assertConstraintRemoved(): Promise<void> {
+      const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+        SELECT count(*)::int AS count
+        FROM pg_constraint
+        WHERE conname = 'event_atomicity_test_check'
+      `;
+      expect(rows[0]!.count).toBe(0);
+    }
+
+    describe('completeExecution atomicity', () => {
+      it('successful COMPLETED transition creates exactly one terminal event', async () => {
+        const { uA, projA, scriptA } = await setup();
+        const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+        await queueSvc.enqueue(execution.id);
+        await queueSvc.claimExecution('worker-1');
+        await queueSvc.markRunning('worker-1', execution.id);
+
+        const beforeEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+
+        await queueSvc.completeExecution('worker-1', execution.id, 'COMPLETED');
+
+        const afterEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+        expect(afterEvents).toBe(beforeEvents + 1);
+
+        const terminalEvent = await prisma.executionEvent.findFirst({
+          where: { executionId: execution.id, newStatus: 'COMPLETED' },
+          orderBy: { createdAt: 'desc' },
+        });
+        expect(terminalEvent).toBeTruthy();
+        expect(terminalEvent!.previousStatus).toBe('RUNNING');
+        expect(terminalEvent!.actorType).toBe('WORKER');
+        expect(terminalEvent!.actorId).toBe('worker-1');
+      });
+
+      it('event creation failure rolls back COMPLETED state transition (real PostgreSQL)', async () => {
+        const { uA, projA, scriptA } = await setup();
+        const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+        await queueSvc.enqueue(execution.id);
+        await queueSvc.claimExecution('worker-1');
+        await queueSvc.markRunning('worker-1', execution.id);
+
+        const before = await prisma.execution.findUnique({ where: { id: execution.id } });
+        expect(before!.status).toBe('RUNNING');
+        const beforeEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+
+        await blockEventInserts();
+        try {
+          await expect(
+            queueSvc.completeExecution('worker-1', execution.id, 'COMPLETED'),
+          ).rejects.toThrow();
+        } finally {
+          await unblockEventInserts();
+          await assertConstraintRemoved();
+        }
+
+        const after = await prisma.execution.findUnique({ where: { id: execution.id } });
+        expect(after!.status).toBe('RUNNING');
+        expect(after!.workerId).toBe('worker-1');
+        expect(after!.version).toBe(before!.version);
+        expect(after!.completedAt).toBeNull();
+
+        const afterEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+        expect(afterEvents).toBe(beforeEvents);
+      });
+
+      it('zero affected rows does not create an event (stale worker)', async () => {
+        const { uA, projA, scriptA } = await setup();
+        const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+        await queueSvc.enqueue(execution.id);
+        await queueSvc.claimExecution('worker-a');
+
+        await prisma.execution.update({
+          where: { id: execution.id },
+          data: { workerId: 'worker-b', version: { increment: 1 } },
+        });
+
+        const beforeEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+
+        await expect(queueSvc.completeExecution('worker-a', execution.id, 'COMPLETED')).rejects.toThrow();
+
+        const afterEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+        expect(afterEvents).toBe(beforeEvents);
+      });
+
+      it('concurrent completions: exactly one wins, no duplicate events', async () => {
+        const { uA, projA, scriptA } = await setup();
+        const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+        await queueSvc.enqueue(execution.id);
+        await queueSvc.claimExecution('worker-1');
+        await queueSvc.markRunning('worker-1', execution.id);
+
+        const beforeEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+
+        const results = await Promise.allSettled([
+          queueSvc.completeExecution('worker-1', execution.id, 'COMPLETED'),
+          queueSvc.completeExecution('worker-1', execution.id, 'FAILED'),
+        ]);
+
+        const fulfilled = results.filter(r => r.status === 'fulfilled');
+        expect(fulfilled.length).toBe(1);
+
+        const afterEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+        expect(afterEvents).toBe(beforeEvents + 1);
+
+        const terminalEvents = await prisma.executionEvent.findMany({
+          where: { executionId: execution.id, newStatus: { in: ['COMPLETED', 'FAILED'] } },
+        });
+        expect(terminalEvents.length).toBe(1);
+      });
+    });
+
+    describe('markRunning atomicity', () => {
+      it('successful STARTING → RUNNING transition creates exactly one event', async () => {
+        const { uA, projA, scriptA } = await setup();
+        const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+        await queueSvc.enqueue(execution.id);
+        await queueSvc.claimExecution('worker-1');
+
+        const beforeEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+
+        await queueSvc.markRunning('worker-1', execution.id);
+
+        const afterEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+        expect(afterEvents).toBe(beforeEvents + 1);
+
+        const runningEvent = await prisma.executionEvent.findFirst({
+          where: { executionId: execution.id, newStatus: 'RUNNING' },
+          orderBy: { createdAt: 'desc' },
+        });
+        expect(runningEvent).toBeTruthy();
+        expect(runningEvent!.previousStatus).toBe('STARTING');
+        expect(runningEvent!.actorType).toBe('WORKER');
+        expect(runningEvent!.actorId).toBe('worker-1');
+      });
+
+      it('event creation failure rolls back RUNNING state transition (real PostgreSQL)', async () => {
+        const { uA, projA, scriptA } = await setup();
+        const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+        await queueSvc.enqueue(execution.id);
+        await queueSvc.claimExecution('worker-1');
+
+        const before = await prisma.execution.findUnique({ where: { id: execution.id } });
+        expect(before!.status).toBe('STARTING');
+        const beforeEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+
+        await blockEventInserts();
+        try {
+          await expect(queueSvc.markRunning('worker-1', execution.id)).rejects.toThrow();
+        } finally {
+          await unblockEventInserts();
+          await assertConstraintRemoved();
+        }
+
+        const after = await prisma.execution.findUnique({ where: { id: execution.id } });
+        expect(after!.status).toBe('STARTING');
+        expect(after!.workerId).toBe('worker-1');
+        expect(after!.version).toBe(before!.version);
+
+        const afterEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+        expect(afterEvents).toBe(beforeEvents);
+      });
+
+      it('zero affected rows does not create an event (wrong worker)', async () => {
+        const { uA, projA, scriptA } = await setup();
+        const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+        await queueSvc.enqueue(execution.id);
+        await queueSvc.claimExecution('worker-1');
+
+        const beforeEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+
+        await expect(queueSvc.markRunning('worker-2', execution.id)).rejects.toThrow();
+
+        const afterEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+        expect(afterEvents).toBe(beforeEvents);
+      });
+
+      it('zero affected rows does not create an event (already RUNNING)', async () => {
+        const { uA, projA, scriptA } = await setup();
+        const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+        await queueSvc.enqueue(execution.id);
+        await queueSvc.claimExecution('worker-1');
+        await queueSvc.markRunning('worker-1', execution.id);
+
+        const beforeEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+
+        await expect(queueSvc.markRunning('worker-1', execution.id)).rejects.toThrow();
+
+        const afterEvents = await prisma.executionEvent.count({
+          where: { executionId: execution.id },
+        });
+        expect(afterEvents).toBe(beforeEvents);
+      });
+    });
+  });
+
   describe('19. Heartbeat lifecycle audit (Day 26)', () => {
     async function setupRunning(worker = 'worker-1', leaseDurationMs?: number) {
       const { uA, projA, scriptA } = await setup();

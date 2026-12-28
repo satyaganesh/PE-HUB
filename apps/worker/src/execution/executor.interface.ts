@@ -39,7 +39,7 @@ export interface Executor {
    * Execute the workload. Day 28 (k6 runtime) implements this.
    * Must not be called in Day 27.
    */
-  run(executionId: string, snapshot: unknown): Promise<ExecutionResult>;
+  run(executionId: string, snapshot: unknown, attemptNumber?: number): Promise<ExecutionResult>;
 
   /**
    * Request termination of an in-flight execution.

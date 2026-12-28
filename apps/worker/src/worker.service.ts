@@ -7,6 +7,7 @@ import { StorageService } from '../../api/src/storage/storage.service';
 import { WorkerConfig } from './worker.config';
 import { WorkerHealth } from './worker.health';
 import { ExecutionPreparationService } from './execution/execution-preparation.service';
+import { DockerReconciliationService } from './execution/docker-reconciliation.service';
 import { ExecutionResult, Executor, EXECUTOR, TerminationResult } from './execution/executor.interface';
 
 interface ActiveExecution {
@@ -21,6 +22,7 @@ export class WorkerService {
   private readonly logger = new Logger(WorkerService.name);
   private running = false;
   private activeExecutions = new Map<string, ActiveExecution>();
+  private reconciliationTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -30,6 +32,7 @@ export class WorkerService {
     private readonly health: WorkerHealth,
     private readonly preparation: ExecutionPreparationService,
     @Inject(EXECUTOR) private readonly executor: Executor,
+    private readonly reconciliation: DockerReconciliationService,
   ) {}
 
   async start(): Promise<void> {
@@ -37,6 +40,20 @@ export class WorkerService {
     this.health.setStarting();
     this.logger.log('Worker started', { workerId: this.config.workerId });
     this.health.setHealthy();
+
+    // Durable reconciliation before claiming new work.
+    try {
+      await this.reconciliation.reconcile();
+    } catch (err) {
+      this.logger.error('Startup reconciliation failed', { error: String(err) });
+    }
+    const interval = this.reconciliation.interval;
+    this.reconciliationTimer = setInterval(() => {
+      void this.reconciliation.reconcile().catch((e) =>
+        this.logger.error('Reconciliation pass failed', { error: String(e) }),
+      );
+    }, interval);
+    this.reconciliationTimer.unref?.();
 
     while (this.running) {
       try {
@@ -56,6 +73,10 @@ export class WorkerService {
 
   async stop(): Promise<void> {
     this.running = false;
+    if (this.reconciliationTimer) {
+      clearInterval(this.reconciliationTimer);
+      this.reconciliationTimer = null;
+    }
     this.health.setDegraded();
 
     // Snapshot the IDs before aborting so this loop still sees every in-flight
@@ -258,7 +279,7 @@ export class WorkerService {
         });
         let result: ExecutionResult;
         try {
-          runPromise = this.executor.run(execution.id, runtimeSnapshot);
+          runPromise = this.executor.run(execution.id, runtimeSnapshot, execution.attemptNumber);
           // Attach a catch handler so a late rejection after timeout cannot
           // produce an unhandled promise rejection.
           runPromise.catch(() => {});

@@ -80,8 +80,35 @@ export async function createProject(orgId: string, name: string, description?: s
   });
 }
 
-export async function listExecutions(): Promise<Execution[]> {
-  return apiJson<Execution[]>('/executions');
+export interface ExecutionListResponse {
+  data: Execution[];
+  meta: {
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  };
+}
+
+export async function listExecutions(params?: {
+  projectId?: string;
+  status?: string[];
+  page?: number;
+  limit?: number;
+  sortBy?: string;
+  sortOrder?: 'asc' | 'desc';
+}): Promise<ExecutionListResponse> {
+  const searchParams = new URLSearchParams();
+  if (params?.projectId) searchParams.set('projectId', params.projectId);
+  if (params?.status) {
+    for (const s of params.status) searchParams.append('status', s);
+  }
+  if (params?.page) searchParams.set('page', String(params.page));
+  if (params?.limit) searchParams.set('limit', String(params.limit));
+  if (params?.sortBy) searchParams.set('sortBy', params.sortBy);
+  if (params?.sortOrder) searchParams.set('sortOrder', params.sortOrder);
+  const query = searchParams.toString() ? `?${searchParams.toString()}` : '';
+  return apiJson<ExecutionListResponse>(`/executions${query}`);
 }
 
 export async function getExecution(id: string): Promise<Execution> {

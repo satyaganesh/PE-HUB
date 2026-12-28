@@ -413,6 +413,134 @@ describe('Execution tenant isolation (e2e)', () => {
     });
   });
 
+  describe('GET /executions (list executions)', () => {
+    async function seedExecutions({ proj, script, t }: any, count: number = 5) {
+      const executions: string[] = [];
+      for (let i = 0; i < count; i++) {
+        const res = await request(app.getHttpServer())
+          .post('/executions')
+          .set('Authorization', `Bearer ${t}`)
+          .send({ ...basePayload, projectId: proj.id, scriptId: script.id, durationSeconds: 60 + i });
+        expect([200, 201]).toContain(res.status);
+        executions.push(res.body.id);
+      }
+      return executions;
+    }
+
+    it('User A can list their own executions with pagination', async () => {
+      const { projA, scriptA, tA } = await setup();
+      await seedExecutions({ proj: projA, script: scriptA, t: tA }, 5);
+
+      const res = await request(app.getHttpServer())
+        .get('/executions')
+        .set('Authorization', `Bearer ${tA}`)
+        .query({ page: 1, limit: 3 });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.length).toBe(3);
+      expect(res.body.meta.total).toBe(5);
+      expect(res.body.meta.page).toBe(1);
+      expect(res.body.meta.limit).toBe(3);
+      expect(res.body.meta.totalPages).toBe(2);
+      // Deterministic sort: newest first
+      expect(new Date(res.body.data[0].submittedAt).getTime()).toBeGreaterThanOrEqual(new Date(res.body.data[1].submittedAt).getTime());
+    });
+
+    it('User A cannot see User B executions', async () => {
+      const { projA, scriptA, projB, scriptB, tA, tB } = await setup();
+      await seedExecutions({ proj: projA, script: scriptA, t: tA }, 3);
+      await seedExecutions({ proj: projB, script: scriptB, t: tB }, 2);
+
+      const res = await request(app.getHttpServer())
+        .get('/executions')
+        .set('Authorization', `Bearer ${tA}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.length).toBe(3);
+      for (const e of res.body.data) {
+        expect(e.projectId).toBe(projA.id);
+      }
+    });
+
+    it('Status filter returns only matching executions', async () => {
+      const { projA, scriptA, tA } = await setup();
+      await seedExecutions({ proj: projA, script: scriptA, t: tA }, 3);
+
+      const res = await request(app.getHttpServer())
+        .get('/executions')
+        .set('Authorization', `Bearer ${tA}`)
+        .query({ status: ['CREATED'] });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.length).toBe(3);
+      for (const e of res.body.data) {
+        expect(e.status).toBe('CREATED');
+      }
+    });
+
+    it('Project filter returns only matching executions', async () => {
+      const { projA, scriptA, orgA, tA } = await setup();
+      const projB = await prisma.project.create({ data: { organizationId: orgA.id, name: 'ProjB' } });
+      const scriptB = await prisma.testScript.create({ data: { projectId: projB.id, name: 'Script B', content: 'export default function(){}' } });
+      await seedExecutions({ proj: projA, script: scriptA, t: tA }, 2);
+      await seedExecutions({ proj: projB, script: scriptB, t: tA }, 2);
+
+      const res = await request(app.getHttpServer())
+        .get('/executions')
+        .set('Authorization', `Bearer ${tA}`)
+        .query({ projectId: projA.id });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.length).toBe(2);
+      for (const e of res.body.data) {
+        expect(e.projectId).toBe(projA.id);
+      }
+    });
+
+    it('Pagination boundary: page beyond total returns empty', async () => {
+      const { projA, scriptA, tA } = await setup();
+      await seedExecutions({ proj: projA, script: scriptA, t: tA }, 2);
+
+      const res = await request(app.getHttpServer())
+        .get('/executions')
+        .set('Authorization', `Bearer ${tA}`)
+        .query({ page: 10, limit: 5 });
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.length).toBe(0);
+      expect(res.body.meta.total).toBe(2);
+      expect(res.body.meta.totalPages).toBe(1);
+    });
+
+    it('Invalid status filter returns 400', async () => {
+      const { projA, scriptA, tA } = await setup();
+      const res = await request(app.getHttpServer())
+        .get('/executions')
+        .set('Authorization', `Bearer ${tA}`)
+        .query({ status: ['INVALID_STATUS'] });
+
+      expect(res.status).toBe(400);
+    });
+
+    it('Unauthenticated execution listing returns 401', async () => {
+      const res = await request(app.getHttpServer()).get('/executions');
+      expect(res.status).toBe(401);
+    });
+
+    it('User with no organizations returns empty list', async () => {
+      const uC = await prisma.user.create({ data: { email: `uc-${Math.random().toString(36).slice(2, 10)}@test.com`, passwordHash: await argon2.hash('password123') } });
+      const lC = await request(app.getHttpServer()).post('/auth/login').send({ email: uC.email, password: 'password123' });
+
+      const res = await request(app.getHttpServer())
+        .get('/executions')
+        .set('Authorization', `Bearer ${lC.body.accessToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.length).toBe(0);
+      expect(res.body.meta.total).toBe(0);
+    });
+  });
+
   describe('Transaction integrity', () => {
     it('Initial event exists for every successfully created execution', async () => {
       const { projA, scriptA, tA } = await setup();

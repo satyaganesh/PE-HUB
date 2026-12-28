@@ -1,6 +1,7 @@
-import { Injectable, ConflictException, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { Injectable, ConflictException, NotFoundException, ForbiddenException, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { Execution, ExecutionStatus } from '@prisma/client';
+import { ObservabilityService } from '../observability/observability.service';
 
 export const DEFAULT_LEASE_DURATION_MS = 300_000;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000;
@@ -45,7 +46,19 @@ interface StaleRecoveryResult {
 export class QueueService {
   private shuttingDown = false;
 
-  constructor(private prisma: PrismaService) {}
+  constructor(private prisma: PrismaService, @Optional() private readonly observability?: ObservabilityService) {}
+
+  private emitExecutionMetric(
+    fn: (obs: ObservabilityService) => void,
+  ): void {
+    if (this.observability) {
+      try {
+        fn(this.observability);
+      } catch {
+        // Metrics emission must never fail an execution transition.
+      }
+    }
+  }
 
   async enqueue(executionId: string): Promise<Execution> {
     const execution = await this.prisma.execution.findUnique({ where: { id: executionId } });
@@ -76,7 +89,8 @@ export class QueueService {
       RETURNING e.*
     `, workerId, leaseDurationMs);
 
-    return result[0] ?? null;
+    const claimed = result[0] ?? null;
+    return claimed;
   }
 
   async heartbeat(
@@ -142,35 +156,37 @@ export class QueueService {
     // Atomic conditional UPDATE enforces: execution ID, worker ownership,
     // expected current status (STARTING), and expected version. No lease check
     // is needed here — the lease was established at claim time.
-    const affected = await this.prisma.$executeRaw`
-      UPDATE "Execution"
-      SET "status" = 'RUNNING',
-          "version" = "version" + 1,
-          "updatedAt" = clock_timestamp(),
-          "startedAt" = clock_timestamp()
-      WHERE "id" = ${executionId}
-        AND "workerId" = ${workerId}
-        AND "status" = 'STARTING'
-        AND "version" = ${execution.version}
-    `;
+    await this.prisma.$transaction(async (tx) => {
+      const affected = await tx.$executeRaw`
+        UPDATE "Execution"
+        SET "status" = 'RUNNING',
+            "version" = "version" + 1,
+            "updatedAt" = clock_timestamp(),
+            "startedAt" = clock_timestamp()
+        WHERE "id" = ${executionId}
+          AND "workerId" = ${workerId}
+          AND "status" = 'STARTING'
+          AND "version" = ${execution.version}
+      `;
 
-    if (affected === 0) {
-      throw new ForbiddenException(
-        `Cannot mark execution ${executionId} RUNNING: not owned, wrong status, ` +
-          'or version conflict',
-      );
-    }
+      if (affected === 0) {
+        throw new ForbiddenException(
+          `Cannot mark execution ${executionId} RUNNING: not owned, wrong status, ` +
+            'or version conflict',
+        );
+      }
 
-    await this.prisma.executionEvent.create({
-      data: {
-        executionId,
-        eventType: 'status_change',
-        previousStatus: execution.status,
-        newStatus: 'RUNNING',
-        actorType: 'WORKER',
-        actorId: workerId,
-        details: `Transition STARTING → RUNNING`,
-      },
+      await tx.executionEvent.create({
+        data: {
+          executionId,
+          eventType: 'status_change',
+          previousStatus: execution.status,
+          newStatus: 'RUNNING',
+          actorType: 'WORKER',
+          actorId: workerId,
+          details: `Transition STARTING → RUNNING`,
+        },
+      });
     });
   }
 
@@ -190,46 +206,49 @@ export class QueueService {
     // Atomic conditional UPDATE enforces every predicate at the database level:
     // execution ID, worker ownership, expected current status, unexpired lease
     // (database clock), and expected version (optimistic concurrency).
-    const affected = await this.prisma.$executeRaw`
-      UPDATE "Execution"
-      SET "status" = ${outcome},
-          "version" = "version" + 1,
-          "updatedAt" = clock_timestamp(),
-          "completedAt" = clock_timestamp(),
-          "workerId" = NULL,
-          "claimedAt" = NULL,
-          "leaseExpiresAt" = NULL,
-          "lastHeartbeatAt" = NULL,
-          "failureCode" = ${failureCode ?? null},
-          "failureMessage" = ${failureMessage ?? null}
-      WHERE "id" = ${executionId}
-        AND "workerId" = ${workerId}
-        AND "status" = ${execution.status}
-        AND "version" = ${execution.version}
-        AND "leaseExpiresAt" > clock_timestamp()
-    `;
+    await this.prisma.$transaction(async (tx) => {
+      const affected = await tx.$executeRaw`
+        UPDATE "Execution"
+        SET "status" = ${outcome},
+            "version" = "version" + 1,
+            "updatedAt" = clock_timestamp(),
+            "completedAt" = clock_timestamp(),
+            "workerId" = NULL,
+            "claimedAt" = NULL,
+            "leaseExpiresAt" = NULL,
+            "lastHeartbeatAt" = NULL,
+            "failureCode" = ${failureCode ?? null},
+            "failureMessage" = ${failureMessage ?? null}
+        WHERE "id" = ${executionId}
+          AND "workerId" = ${workerId}
+          AND "status" = ${execution.status}
+          AND "version" = ${execution.version}
+          AND "leaseExpiresAt" > clock_timestamp()
+      `;
 
-    if (affected === 0) {
-      // Could not atomically satisfy all predicates: worker mismatch, wrong
-      // status, expired lease, or version conflict. Do not create a terminal
-      // event — no misleading event record for a transition that did not occur.
-      throw new ForbiddenException(
-        `Cannot transition execution ${executionId}: not owned, wrong status, ` +
-          'expired lease, or version conflict',
-      );
-    }
+      if (affected === 0) {
+        // Could not atomically satisfy all predicates: worker mismatch, wrong
+        // status, expired lease, or version conflict. Do not create a terminal
+        // event — no misleading event record for a transition that did not occur.
+        throw new ForbiddenException(
+          `Cannot transition execution ${executionId}: not owned, wrong status, ` +
+            'expired lease, or version conflict',
+        );
+      }
 
-    // Create terminal event only after the conditional update succeeded.
-    await this.prisma.executionEvent.create({
-      data: {
-        executionId,
-        eventType: 'status_change',
-        previousStatus: execution.status,
-        newStatus: outcome,
-        actorType: workerId ? 'WORKER' : 'SYSTEM',
-        actorId: workerId ?? null,
-        details: `Transition ${execution.status} → ${outcome}`,
-      },
+      this.emitExecutionMetric((obs) => obs.recordTerminalTransition(outcome, execution.executorType));
+
+      await tx.executionEvent.create({
+        data: {
+          executionId,
+          eventType: 'status_change',
+          previousStatus: execution.status,
+          newStatus: outcome,
+          actorType: workerId ? 'WORKER' : 'SYSTEM',
+          actorId: workerId ?? null,
+          details: `Transition ${execution.status} → ${outcome}`,
+        },
+      });
     });
   }
 
@@ -341,6 +360,8 @@ export class QueueService {
             );
           }
 
+          this.emitExecutionMetric((obs) => obs.recordTerminalTransition('FAILED', execution.executorType));
+
           await tx.executionEvent.create({
             data: {
               executionId,
@@ -409,15 +430,14 @@ export class QueueService {
           skipped++;
         }
         // P2024: connection pool timeout / infrastructure failure. This is an
-        // infrastructure failure, not a benign concurrency conflict. Count it
-        // as failed and PROPAGATE it so the caller cannot mistake an outage for
-        // successful recovery; do not silently continue.
+        // infrastructure failure, not a benign concurrency conflict. PROPAGATE
+        // it so the caller cannot mistake an outage for successful recovery;
+        // do not silently continue.
         else if (prismaErr.code === 'P2024') {
-          failed++;
           throw err;
         }
         // P2034: serialization/deadlock transaction conflict. Apply a small
-        // bounded retry policy; if it persists, count as failed and PROPAGATE.
+        // bounded retry policy; if it persists, PROPAGATE.
         // Do not silently continue and do not report success.
         else if (prismaErr.code === 'P2034') {
           let lastError: unknown = err;
@@ -437,23 +457,20 @@ export class QueueService {
               // Only retry on P2034; any other error is non-retryable and
               // should propagate immediately.
               if (retryCode !== 'P2034') {
-                failed++;
                 throw retryErr;
               }
             }
           }
           if (!resolved) {
-            failed++;
             throw lastError;
           }
           // Recovered successfully via bounded retry: count as recovered.
           recovered++;
           continue;
         }
-        // Any other database error: count as failed and propagate so it is
-        // visible to the caller rather than silently swallowed.
+        // Any other database error: propagate so it is visible to the caller
+        // rather than silently swallowed.
         else {
-          failed++;
           throw err;
         }
       }
@@ -488,6 +505,8 @@ export class QueueService {
       if (!updated) {
         throw new ForbiddenException('Stale recovery conflict: version or lease changed');
       }
+
+      this.emitExecutionMetric((obs) => obs.recordTerminalTransition('FAILED', exec.executorType));
 
       await tx.executionEvent.create({
         data: {

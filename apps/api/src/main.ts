@@ -24,5 +24,10 @@ async function bootstrap() {
   const document = SwaggerModule.createDocument(app, config);
   SwaggerModule.setup('api/docs', app, document);
   await app.listen(process.env.PORT ? Number(process.env.PORT) : 3001);
+
+  // Enable NestJS shutdown hooks so providers implementing
+  // OnApplicationShutdown (e.g. RecoveryScheduler) are invoked on termination.
+  // NestJS registers SIGTERM/SIGINT listeners that call app.close() exactly once.
+  app.enableShutdownHooks();
 }
 bootstrap();
