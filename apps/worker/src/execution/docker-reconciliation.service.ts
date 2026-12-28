@@ -160,8 +160,10 @@ export class DockerReconciliationService {
         continue;
       }
 
-      // Terminal -> clean (only resources matching the terminal attempt)
-      await this.cleanExecution(execId, containers, networks, counters, row.attemptNumber);
+      // Terminal -> clean all resources for this execution. No attempt is in
+      // flight after a terminal transition, so old-attempt resources left over
+      // from a crashed previous attempt must be reclaimed as well.
+      await this.cleanExecution(execId, containers, networks, counters, undefined);
     }
 
     counters.durationMs = this.clock() - start;
