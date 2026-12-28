@@ -602,4 +602,57 @@ const docker = (globalThis as any).__mockDocker;
       }
     });
   });
+
+  describe('proxy attachment regression', () => {
+    it('attaches proxy to execution network and connects proxy to bridge', async () => {
+      const proxyContainer = { id: 'proxy-cid', start: jest.fn().mockResolvedValue({}), stop: jest.fn().mockResolvedValue({}), remove: jest.fn().mockResolvedValue({}) };
+      const k6Container = makeContainer({ exitCode: 0, stdout: JSON.stringify({ metrics: {} }) });
+      const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      docker.createContainer.mockReset().mockResolvedValueOnce(proxyContainer).mockResolvedValue(k6Container);
+      const bridge = { connect: jest.fn().mockResolvedValue({}) };
+      docker.getNetwork.mockReset().mockReturnValue(bridge);
+      docker.modem.demuxStream.mockReset();
+      installDemux(docker);
+
+      const ex = makeExecutor();
+      const r = await ex.run('exec-proxy', snap(SCRIPT, SCRIPT_HASH, 30));
+
+      expect(r.outcome).toBe('COMPLETED');
+      // Proxy container created on execution network
+      const proxyCfg = docker.createContainer.mock.calls[0][0];
+      expect(proxyCfg.HostConfig.NetworkMode).toBe('test-net');
+      expect(proxyCfg.Labels['pe-hub.executionId']).toBe('exec-proxy');
+      expect(proxyCfg.Labels['pe-hub.attemptNumber']).toBe('1');
+      // Proxy connected to bridge for outbound
+      expect(bridge.connect).toHaveBeenCalledWith({ Container: 'proxy-cid' });
+    });
+  });
+
+  describe('cleanup ordering regression', () => {
+    it('removes k6 container before destroying execution network', async () => {
+      const destroyNetwork = jest.fn().mockResolvedValue(undefined);
+      const container = makeContainer({ exitCode: 0, stdout: JSON.stringify({ metrics: {} }) });
+      const docker = (globalThis as any).__mockDocker;
+      docker.createNetwork.mockReset().mockResolvedValue({});
+      docker.createContainer.mockReset().mockResolvedValue(container);
+      docker.modem.demuxStream.mockReset();
+      installDemux(docker);
+
+      const ex = new DockerK6Executor({} as any, {} as any, {
+        createExecutionNetwork: async () => ({ success: true, networkName: 'test-net', networkId: 'test-id' }),
+        destroyExecutionNetwork: destroyNetwork,
+        verifyNetworkIsolation: async () => true,
+      } as any);
+
+      const r = await ex.run('exec-order', snap(SCRIPT, SCRIPT_HASH, 30));
+
+      expect(r.outcome).toBe('COMPLETED');
+      const removeOrder = container.remove.mock.invocationCallOrder[0];
+      const destroyOrder = destroyNetwork.mock.invocationCallOrder[0];
+      expect(removeOrder).toBeDefined();
+      expect(destroyOrder).toBeDefined();
+      expect(removeOrder).toBeLessThan(destroyOrder);
+    });
+  });
 });
