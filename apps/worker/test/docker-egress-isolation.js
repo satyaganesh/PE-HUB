@@ -160,9 +160,12 @@ async function scenarioE(){
     proxy=await docker.createContainer({Image:PROXY_IMAGE,Env:['APPROVED_DESTINATIONS=[{"hostname":"'+dip+'","port":443}]','PROXY_PORT=3128'],NetworkingConfig:{EndpointsConfig:{[n4]:{},[xnet]:{}}},HostConfig:{},Labels:{'pe-hub.executionId':n4,'pe-hub.component':'proxy'}});
     await proxy.start();
     await new Promise(r=>setTimeout(r,3000));
+    const pi=await proxy.inspect();
+    const proxyIp=pi.NetworkSettings.Networks[n4].IPAddress;
+    log('proxy IP on N4: '+proxyIp);
 
     // via proxy
-    const rv=await runEphemeral('curlimages/curl:latest',n4,`curl -sk --connect-timeout 5 --max-time 10 -x http://proxy:3128 https://${dip}/ || true`,['HTTPS_PROXY=http://proxy:3128']);
+    const rv=await runEphemeral('curlimages/curl:latest',n4,`curl -sk --connect-timeout 5 --max-time 10 -x http://${proxyIp}:3128 https://${dip}/ || true`,['HTTPS_PROXY=http://${proxyIp}:3128']);
 
 
     log('via-proxy output: '+rv.out.slice(0,200).replace(/\n/g,' '));
