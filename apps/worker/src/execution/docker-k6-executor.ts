@@ -375,7 +375,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
   }
 
   private async stopContainer(container: Docker.Container, executionId: string): Promise<TerminationResult> {
-    let terminationOutcome: TerminationOutcome = 'UNKNOWN';
+    let terminationOutcome: TerminationOutcome;
     let cleanupError: string | undefined;
 
     // 1. Request graceful termination with bounded timeout.
@@ -629,8 +629,8 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     // and decoded into RUNTIME_SCRIPT_DIR (a writable tmpfs) by an exec, then
     // k6 runs from that path. No host bind mount is used and the read-only
     // rootfs is preserved.
-    let exitCode: number | null = null;
-    let timedOut = false;
+    let exitCode: number | null;
+    let timedOut: boolean;
 
     const scriptB64 = Buffer.from(script, 'utf8').toString('base64');
     const writeCmd = ['/bin/sh', '-c', `echo '${scriptB64}' | base64 -d > ${RUNTIME_SCRIPT_DIR}/script.js`];
@@ -658,7 +658,7 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     // version/stream routing it may arrive on stdout or stderr, so search both.
     const summarySource = stdoutText + '\n' + stderrText;
 
-    let summary: unknown | null = null;
+    let summary: unknown | null;
     const summaryMarker = summaryMarkerParam ?? DockerK6Executor.SUMMARY_MARKER;
     // Check for duplicate markers (spoofing detection)
     const markerCount = (summarySource.match(new RegExp(summaryMarker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')) || []).length;
@@ -830,7 +830,6 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
     for (const c of chunks) {
       if (total + c.length > MAX_CAPTURED_OUTPUT_BYTES) {
         kept.push(c.subarray(0, MAX_CAPTURED_OUTPUT_BYTES - total));
-        total = MAX_CAPTURED_OUTPUT_BYTES;
         break;
       }
       kept.push(c);

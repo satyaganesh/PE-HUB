@@ -427,15 +427,14 @@ export class QueueService {
           skipped++;
         }
         // P2024: connection pool timeout / infrastructure failure. This is an
-        // infrastructure failure, not a benign concurrency conflict. Count it
-        // as failed and PROPAGATE it so the caller cannot mistake an outage for
-        // successful recovery; do not silently continue.
+        // infrastructure failure, not a benign concurrency conflict. PROPAGATE
+        // it so the caller cannot mistake an outage for successful recovery;
+        // do not silently continue.
         else if (prismaErr.code === 'P2024') {
-          failed++;
           throw err;
         }
         // P2034: serialization/deadlock transaction conflict. Apply a small
-        // bounded retry policy; if it persists, count as failed and PROPAGATE.
+        // bounded retry policy; if it persists, PROPAGATE.
         // Do not silently continue and do not report success.
         else if (prismaErr.code === 'P2034') {
           let lastError: unknown = err;
@@ -455,23 +454,20 @@ export class QueueService {
               // Only retry on P2034; any other error is non-retryable and
               // should propagate immediately.
               if (retryCode !== 'P2034') {
-                failed++;
                 throw retryErr;
               }
             }
           }
           if (!resolved) {
-            failed++;
             throw lastError;
           }
           // Recovered successfully via bounded retry: count as recovered.
           recovered++;
           continue;
         }
-        // Any other database error: count as failed and propagate so it is
-        // visible to the caller rather than silently swallowed.
+        // Any other database error: propagate so it is visible to the caller
+        // rather than silently swallowed.
         else {
-          failed++;
           throw err;
         }
       }

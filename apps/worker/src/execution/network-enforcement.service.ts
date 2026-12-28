@@ -39,7 +39,7 @@ export class NetworkEnforcementService {
 
     const namespaceName = `pehub-exec-${policy.executionId}`;
     let vethHost = '';
-    let vethContainer = '';
+    let vethContainer: string;
     try {
       // Create network namespace
       const createResult = await this.commandRunner.run('ip', ['netns', 'add', namespaceName]);
