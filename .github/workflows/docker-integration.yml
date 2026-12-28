@@ -52,6 +52,12 @@ jobs:
           DATABASE_URL: ${{ env.DATABASE_URL }}
         run: npx prisma migrate deploy
 
+      - name: Prisma generate
+        working-directory: apps/api
+        env:
+          DATABASE_URL: ${{ env.DATABASE_URL }}
+        run: npx prisma generate
+
       - name: Build API
         working-directory: apps/api
         run: npm run build
@@ -205,6 +211,12 @@ jobs:
         env:
           DATABASE_URL: ${{ env.DATABASE_URL }}
         run: npx prisma migrate deploy
+
+      - name: Prisma generate
+        working-directory: apps/api
+        env:
+          DATABASE_URL: ${{ env.DATABASE_URL }}
+        run: npx prisma generate
 
       - name: Build API
         working-directory: apps/api
