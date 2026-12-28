@@ -20,7 +20,7 @@ export class DockerNetworkEnforcement {
     this.docker = new Docker({ socketPath: dockerSocket });
   }
 
-  async createExecutionNetwork(executionId: string): Promise<DockerNetworkBoundary> {
+  async createExecutionNetwork(executionId: string, attemptNumber: number = 1): Promise<DockerNetworkBoundary> {
     const networkName = `pehub-exec-${executionId}`;
     try {
       const network = await this.docker.createNetwork({
@@ -36,6 +36,7 @@ export class DockerNetworkEnforcement {
         Labels: {
           'pe-hub.executionId': executionId,
           'pe-hub.networkType': 'execution-internal',
+          'pe-hub.attemptNumber': String(attemptNumber),
         },
       });
       this.logger.log(`Created internal execution network: ${networkName} (${network.id})`);

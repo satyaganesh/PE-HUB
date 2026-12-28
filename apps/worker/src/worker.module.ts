@@ -7,6 +7,7 @@ import { WorkerConfig, loadWorkerConfig } from './worker.config';
 import { ExecutionPreparationService } from './execution/execution-preparation.service';
 import { DockerK6Executor } from './execution/docker-k6-executor';
 import { DockerNetworkEnforcement } from './execution/docker-network-enforcement';
+import { DockerReconciliationService } from './execution/docker-reconciliation.service';
 import { EXECUTOR } from './execution/executor.interface';
 import { WorkerService } from './worker.service';
 
@@ -19,6 +20,7 @@ import { WorkerService } from './worker.service';
     ExecutionPreparationService,
     DockerNetworkEnforcement,
     DockerK6Executor,
+    DockerReconciliationService,
     { provide: EXECUTOR, useExisting: DockerK6Executor },
     WorkerService,
     {
