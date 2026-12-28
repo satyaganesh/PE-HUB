@@ -175,7 +175,15 @@ async function scenarioE(){
     else { pass('E direct blocked'); }
   }catch(e){ fail('E',e); }
   finally{
-    if(proxy) await proxy.remove({force:true}).catch(()=>{});
+    if(proxy){
+      try{
+        const plogs=sh('docker logs --timestamps '+proxy.id+' 2>&1');
+        log('===== BEGIN EGRESS PROXY DIAGNOSTICS =====');
+        process.stdout.write(plogs+'\n');
+        log('===== END EGRESS PROXY DIAGNOSTICS =====');
+      }catch(e){ log('proxy log capture failed: '+(e.message||e)); }
+      await proxy.remove({force:true}).catch(()=>{});
+    }
     if(dest) await dest.remove({force:true}).catch(()=>{});
     await N4.remove().catch(()=>{}); await X.remove().catch(()=>{});
   }
