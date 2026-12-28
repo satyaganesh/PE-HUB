@@ -41,10 +41,6 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install ESLint (transient, not in package.json)
-        run: npm install --no-save eslint @eslint/js @typescript-eslint/parser @typescript-eslint/eslint-plugin
-        working-directory: apps/api
-
       - name: Prisma validate
         working-directory: apps/api
         env:
@@ -110,10 +106,6 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install ESLint (transient, not in package.json)
-        run: npm install --no-save eslint @eslint/js @typescript-eslint/parser @typescript-eslint/eslint-plugin
-        working-directory: apps/worker
-
       - name: Prisma validate
         working-directory: apps/api
         env:
@@ -171,10 +163,6 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
-
-      - name: Install ESLint (transient, not in package.json)
-        run: npm install --no-save eslint @typescript-eslint/parser @typescript-eslint/eslint-plugin
-        working-directory: apps/web
 
       - name: Lint
         working-directory: apps/web
