@@ -73,13 +73,33 @@ jobs:
 
       - name: Build worker
         working-directory: apps/worker
-        run: npm run build
+
 
       - name: Verify pinned k6 image digest
         run: |
           echo "Pulling production k6 runtime image (digest pin)..."
           docker pull ${{ env.K6_IMAGE }}
           docker inspect ${{ env.K6_IMAGE }} --format='{{.Id}}'
+
+      - name: Run execution dispatch E2E tests (real Docker)
+        working-directory: apps/worker
+        env:
+          DATABASE_URL: ${{ env.DATABASE_URL }}
+          NODE_ENV: ${{ env.NODE_ENV }}
+          PEHUB_SECCOMP_REQUIRED: ${{ env.PEHUB_SECCOMP_REQUIRED }}
+          K6_IMAGE: ${{ env.K6_IMAGE }}
+          PROXY_IMAGE: ${{ env.PROXY_IMAGE }}
+          WORKER_POLLING_INTERVAL_MS: "1000"
+          WORKER_LEASE_DURATION_MS: "60000"
+          WORKER_HEARTBEAT_INTERVAL_MS: "2000"
+          WORKER_EXECUTION_TIMEOUT_MS: "120000"
+        run: |
+          set -o pipefail
+          npx jest execution-e2e-vertical.e2e-spec.ts execution-dispatch.e2e-spec.ts 2>&1 | tee /tmp/execution-e2e-output.txt
+          exit ${PIPESTATUS[0]}
+
+
+
 
       - name: Start local test app (nginx on bridge)
         run: |

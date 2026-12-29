@@ -26,6 +26,10 @@ const dockerAvailable = (() => {
   }
 })();
 
+if (!dockerAvailable && process.env.CI === 'true') {
+  throw new Error('Docker/proxy prerequisites required in CI but unavailable');
+}
+
 jest.setTimeout(180000);
 
 const describeDocker = dockerAvailable ? describe : describe.skip;

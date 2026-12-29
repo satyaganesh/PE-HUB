@@ -22,6 +22,10 @@ const dockerAvailable = (() => {
   }
 })();
 
+if (!dockerAvailable && process.env.CI === 'true') {
+  throw new Error('Docker/proxy prerequisites required in CI but unavailable');
+}
+
 jest.setTimeout(60000);
 
 describe('Execution dispatch (e2e)', () => {
