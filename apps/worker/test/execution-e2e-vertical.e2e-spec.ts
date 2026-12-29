@@ -19,6 +19,7 @@ import { execSync } from 'child_process';
 const dockerAvailable = (() => {
   try {
     execSync('docker info', { stdio: 'ignore', timeout: 5000 });
+    execSync('docker image inspect pe-hub-egress-proxy:latest', { stdio: 'ignore', timeout: 5000 });
     return true;
   } catch {
     return false;
