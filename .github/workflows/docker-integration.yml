@@ -73,6 +73,7 @@ jobs:
 
       - name: Build worker
         working-directory: apps/worker
+        run: npm run build
 
 
       - name: Verify pinned k6 image digest
