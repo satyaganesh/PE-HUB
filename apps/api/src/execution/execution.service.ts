@@ -175,6 +175,7 @@ export class ExecutionService {
           data: {
             executionId: created.id,
             eventType: 'status_change',
+            previousStatus: null,
             newStatus: 'CREATED',
             actorType: 'USER',
             actorId: userId,
@@ -182,14 +183,38 @@ export class ExecutionService {
           },
         });
 
-        return created;
+        // Atomic production dispatch: transition CREATED -> QUEUED within the
+        // same transaction so the execution becomes claimable by workers and
+        // both lifecycle events are committed together (no stranded CREATED).
+        const queued = await tx.execution.update({
+          where: { id: created.id, version: 1 },
+          data: {
+            status: 'QUEUED',
+            version: { increment: 1 },
+            updatedAt: new Date(),
+          },
+        });
+
+        await tx.executionEvent.create({
+          data: {
+            executionId: created.id,
+            eventType: 'status_change',
+            previousStatus: 'CREATED',
+            newStatus: 'QUEUED',
+            actorType: 'SYSTEM',
+            actorId: null,
+            details: 'Transition CREATED → QUEUED',
+          },
+        });
+
+        return queued;
       });
 
       return { execution, isDuplicate: false };
     } catch (err) {
       const e = err as { code?: string };
       if (e.code === 'P2002' && dto.idempotencyKey) {
-        // Race condition: another request created it first
+        // Race condition: another request created it first (already dispatched)
         const existing = await this.prisma.execution.findFirst({
           where: {
             organizationId: organization.id,
