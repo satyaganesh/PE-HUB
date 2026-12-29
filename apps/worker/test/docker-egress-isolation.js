@@ -25,7 +25,7 @@ process.on('SIGTERM',()=>{ cleanupTmp(); process.exit(143); });
 // failures clean up the temp directory and rethrow the original error.
 let CERT_B64, KEY_B64;
 try{
-  sh('docker run --rm -v ' + JSON.stringify(_tmpDir) + ':/out alpine:3.18 sh -c "apk add --no-cache openssl >/dev/null 2>&1; openssl req -x509 -newkey rsa:2048 -keyout /out/key.pem -out /out/cert.pem -days 1 -nodes -subj /CN=localhost >/dev/null 2>&1"');
+  sh('docker run --rm -v ' + JSON.stringify(_tmpDir) + ':/out alpine:3.18 sh -c "apk add --no-cache openssl >/dev/null 2>&1; openssl req -x509 -newkey rsa:2048 -keyout /out/key.pem -out /out/cert.pem -days 1 -nodes -subj /CN=localhost >/dev/null 2>&1; chmod 644 /out/cert.pem /out/key.pem"');
   CERT_B64 = fs.readFileSync(path.join(_tmpDir, 'cert.pem')).toString('base64');
   KEY_B64 = fs.readFileSync(path.join(_tmpDir, 'key.pem')).toString('base64');
 } catch(e){
