@@ -991,38 +991,44 @@ describe('Execution queue foundation (e2e)', () => {
       expect(rows[0]!.count).toBe(0);
     }
 
-    it('transitionState rolls back execution update when event insert fails', async () => {
-      const { uA, projA, scriptA } = await setup();
-      const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
+     it('transitionState rolls back execution update when event insert fails', async () => {
+       const { uA, projA, scriptA } = await setup();
+       const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
 
-      // Initial state from submitExecution: CREATED, version 1, 1 event
-      const before = await prisma.execution.findUnique({ where: { id: execution.id } });
-      const beforeEvents = await prisma.executionEvent.count({
-        where: { executionId: execution.id },
-      });
-      expect(before!.status).toBe('CREATED');
-      expect(before!.version).toBe(1);
-      expect(before!.attemptNumber).toBe(0);
-      expect(beforeEvents).toBe(1);
+       // Initial state from submitExecution: QUEUED, version 2, 2 events
+       const before = await prisma.execution.findUnique({ where: { id: execution.id } });
+       const beforeEvents = await prisma.executionEvent.count({
+         where: { executionId: execution.id },
+       });
+       expect(before!.status).toBe('QUEUED');
+       expect(before!.version).toBe(2);
+       expect(before!.attemptNumber).toBe(0);
+       expect(beforeEvents).toBe(2);
 
-      await blockEventInserts();
-      try {
-        await expect(queueSvc.enqueue(execution.id)).rejects.toThrow();
-      } finally {
-        await unblockEventInserts();
-        await assertConstraintRemoved();
-      }
+       // Claim the execution so it is STARTING, then attempt markRunning under a
+       // blocked event insert to verify rollback of STARTING -> RUNNING.
+       await queueSvc.claimExecution('worker-1');
+       const claimed = await prisma.execution.findUnique({ where: { id: execution.id } });
+       expect(claimed!.status).toBe('STARTING');
 
-      // Verify state is unchanged after rollback
-      const after = await prisma.execution.findUnique({ where: { id: execution.id } });
-      const afterEvents = await prisma.executionEvent.count({
-        where: { executionId: execution.id },
-      });
-      expect(after!.status).toBe('CREATED');
-      expect(after!.version).toBe(1);
-      expect(after!.attemptNumber).toBe(before!.attemptNumber);
-      expect(afterEvents).toBe(1);
-    });
+       await blockEventInserts();
+       try {
+         await expect(queueSvc.markRunning('worker-1', execution.id)).rejects.toThrow();
+       } finally {
+         await unblockEventInserts();
+         await assertConstraintRemoved();
+       }
+
+       // Verify state is unchanged after rollback
+       const after = await prisma.execution.findUnique({ where: { id: execution.id } });
+       const afterEvents = await prisma.executionEvent.count({
+         where: { executionId: execution.id },
+       });
+       expect(after!.status).toBe('STARTING');
+       expect(after!.version).toBe(claimed!.version);
+       expect(after!.attemptNumber).toBe(before!.attemptNumber);
+       expect(afterEvents).toBe(beforeEvents);
+     });
 
     it('recoverStaleLeases rolls back execution update when event insert fails', async () => {
       const { uA, projA, scriptA } = await setup();
@@ -1641,11 +1647,10 @@ describe('Execution queue foundation (e2e)', () => {
 
     it('stale worker cannot markRunning after ownership change', async () => {
       const { uA, projA, scriptA } = await setup();
-      const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
-      await queueSvc.enqueue(execution.id);
+       const { execution } = await submitExecution(uA.id, projA.id, scriptA.id);
 
-      // Worker A claims (STARTING)
-      await queueSvc.claimExecution('worker-a', 60000);
+       // Worker A claims (STARTING)
+       await queueSvc.claimExecution('worker-a', 60000);
 
       // Worker B takes ownership
       await prisma.execution.update({

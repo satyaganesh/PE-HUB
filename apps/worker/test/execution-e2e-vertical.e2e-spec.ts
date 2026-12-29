@@ -14,9 +14,22 @@ import { StorageService } from '../../api/src/storage/storage.service';
 import { ExecutionService } from '../../api/src/execution/execution.service';
 import { DockerReconciliationService } from '../src/execution/docker-reconciliation.service';
 
+import { execSync } from 'child_process';
+
+const dockerAvailable = (() => {
+  try {
+    execSync('docker info', { stdio: 'ignore', timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 jest.setTimeout(180000);
 
-describe('Execution E2E vertical slice', () => {
+const describeDocker = dockerAvailable ? describe : describe.skip;
+
+describeDocker('Execution E2E vertical slice', () => {
   let apiApp: INestApplication;
   let workerApp: any;
   let worker: WorkerService;

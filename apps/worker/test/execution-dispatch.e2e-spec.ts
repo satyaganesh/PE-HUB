@@ -10,6 +10,17 @@ import { WorkerModule } from '../../worker/src/worker.module';
 import { PrismaService } from '../../api/src/prisma/prisma.service';
 import { WorkerService } from '../../worker/src/worker.service';
 
+import { execSync } from 'child_process';
+
+const dockerAvailable = (() => {
+  try {
+    execSync('docker info', { stdio: 'ignore', timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 jest.setTimeout(60000);
 
 describe('Execution dispatch (e2e)', () => {
@@ -100,7 +111,7 @@ describe('Execution dispatch (e2e)', () => {
     expect(a.body.id).toBe(b.body.id);
   });
 
-  it('6. worker can claim the automatically queued execution', async () => {
+  (dockerAvailable ? it : it.skip)('6. worker can claim the automatically queued execution', async () => {
     const { proj, script, token } = await setup();
     const res = await request(app.getHttpServer()).post('/executions').set('Authorization', `Bearer ${token}`).send({ projectId: proj.id, scriptId: script.id, durationSeconds: 5, executorType: 'k6', approvedDestinations: [], thresholds: [] });
     const execId = res.body.id;
@@ -115,7 +126,7 @@ describe('Execution dispatch (e2e)', () => {
     expect(status).toBe('COMPLETED');
   });
 
-  it('7. concurrent idempotent submissions: single row, single events, worker processes once, COMPLETED', async () => {
+  (dockerAvailable ? it : it.skip)('7. concurrent idempotent submissions: single row, single events, worker processes once, COMPLETED', async () => {
     const { proj, script, token } = await setup();
     const key = `concurrent-${uid()}`;
     const payload = { projectId: proj.id, scriptId: script.id, durationSeconds: 5, executorType: 'k6', approvedDestinations: [], thresholds: [], idempotencyKey: key };
