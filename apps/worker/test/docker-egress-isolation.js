@@ -6,8 +6,32 @@ const Docker = require('dockerode');
 const docker = new Docker({ socketPath: process.env.DOCKER_SOCKET || '/var/run/docker.sock' });
 
 const PROXY_IMAGE = process.env.PROXY_IMAGE || 'pe-hub-egress-proxy:latest';
-const CERT_B64='LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURGakNDQWY2Z0F3SUJBZ0lVQW5hbldJUkpOd0pwbFpVVnpJL3orRHZDS2JFd0RRWUpLb1pJaHZjTkFRRUwKQlFBd0R6RU5NQXNHQTFVRUF3d0VaR1Z6ZERBZUZ3MHlOakV5TWpneE56TTRNemRhRncwek5qRXlNalV4TnpNNApNemRhTUE4eERUQUxCZ05WQkFNTUJHUmxjM1F3Z2dFaU1BMEdDU3FHU0liM0RRRUJBUVVBQTRJQkR3QXdnZ0VLCkFvSUJBUUNXZ0RJQVV4MGFlS25vOG1KYmY2bnl4d2VxTXpMM0p3U1hTY1gzNkdiNk0vVUpKdlpjWUVlV0hVNTIKaFJSUHRZclJZMHh6T25MWDhCUXFaa1BKdzdwQXY2T2ZOUkw5SzlCUVM1K25PUHdWbTY3Nm9scGFFVUhsNVN1Sgo3cHN2Si9hZnBqRFIvWmp2bDNtMjAxL2djMzNKS1NyUEZQV21MQnVSb2JJWXY3aGdtQjZpSVUyM0dKbUU3eStpCnRpTTZNY0VWZ0tic3U0amZ6b2lwL1FUdXJYRFg4OTdFS29sdTBBWjI3SFJLRzEzYXN3VUFXZXA5N1ZNYkZhU0QKcHNyNUExQ1BOSmgrcXZXTnc2b0RwVDdkdnRTblpLbkwxK3RsRENWbXZhUldUYUxVOEJ3NHppUHpaNm5hQ3Q2dwpYTDA5S055MFhEUExUNHErTVQrcU85ZnQ3UHV4QWdNQkFBR2phakJvTUIwR0ExVWREZ1FXQkJRNW85Zm1wa1pFCnBNS252MVBhRmtPM01TdndNekFmQmdOVkhTTUVHREFXZ0JRNW85Zm1wa1pFcE1LbnYxUGFGa08zTVN2d016QVAKQmdOVkhSTUJBZjhFQlRBREFRSC9NQlVHQTFVZEVRUU9NQXlDQkdSbGMzU0hCTXNBY1Fvd0RRWUpLb1pJaHZjTgpBUUVMQlFBRGdnRUJBREZwaDBsRk8zK3JOdVNmNThZcTB6ZmxjRFp5Zi9HYk42TU4xR0RKTFBwbWtkbEh6THpkCjJTcCtBMVpoRUljaWFNajVYZ2N3TnB3K0dTNmMza0ZDYzZvUVNPRk91aUdjeSs5dy95aXVVakJwT3R5TlcwNnEKZXF4NUlyL2VzKys3YS9RTUNuMmFvQ0tNV2dVTU90NEl6N0l4SUZzVlJUcThueDY3K0JTdFFoQWw1QnNjaHJ6dQpPeDFodVN3b2lIam9nclYyVWZkRytIZ2RlVytNTkNYRkx0RmxQWVAvZXBIV1ZZVmZDeFdNR0JwcmUzeFo3YTZCCm10VVUrbzZvWmtzMHFMME01bW5yQ3RUdDJzTmNlSDB0ZTFYYmJNMW40dS96emFKcFRjb3JwQ2RxV09MTkJEbngKaUhNVCs2WktYYW05UDhOVFRIaW9mT0czOTRnSXFnMXRiVkk9Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K';
-const KEY_B64='LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2UUlCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktjd2dnU2pBZ0VBQW9JQkFRQ1dnRElBVXgwYWVLbm8KOG1KYmY2bnl4d2VxTXpMM0p3U1hTY1gzNkdiNk0vVUpKdlpjWUVlV0hVNTJoUlJQdFlyUlkweHpPbkxYOEJRcQpaa1BKdzdwQXY2T2ZOUkw5SzlCUVM1K25PUHdWbTY3Nm9scGFFVUhsNVN1Sjdwc3ZKL2FmcGpEUi9aanZsM20yCjAxL2djMzNKS1NyUEZQV21MQnVSb2JJWXY3aGdtQjZpSVUyM0dKbUU3eStpdGlNNk1jRVZnS2JzdTRqZnpvaXAKL1FUdXJYRFg4OTdFS29sdTBBWjI3SFJLRzEzYXN3VUFXZXA5N1ZNYkZhU0Rwc3I1QTFDUE5KaCtxdldOdzZvRApwVDdkdnRTblpLbkwxK3RsRENWbXZhUldUYUxVOEJ3NHppUHpaNm5hQ3Q2d1hMMDlLTnkwWERQTFQ0cStNVCtxCk85ZnQ3UHV4QWdNQkFBRUNnZ0VBRHRNVzJjaFdGQTd4c2FQNmcwZktma01Ub3JURFh1d0ZmRCtFbEJ4YzFHVjgKekFkOStmQno3TG43U2hwbXUwbEhJTVAydWx6MkJnWThma2F2ZzdiWGFGeFlLaTBJcjA1N0NRWEI5cTlheVdnWgo3czlDTmlBQURUeXJNcjJCcEwzN2daTlZ1TUdScUh3VHZhb0poaXJxSjMvNkd3YldBYVhUbTE5QmswV0RUR1JZCjBCL0RzL3RCQmNJUzJWOHI2MXY2anMwWGpFb1RUYkVRRUxHbzhBVTBlZk9PWXNSWWhJWG1NQ3pnd1hqVEsvYUQKZU9CNVNxSlQyaTdvb1VDNk52OEdsNXZhRzBkYmlOM2RRMTBGWEVaS0ZQVVNWY2lKOUJTS1NRRTNYWFRycnJjTwovaTZ5UXh5YTUwaW4rcTA1N3VOaFVjNjVEUDhELzVTb3E3eXRibnZKendLQmdRRFNubG5YcmxlWHhQcXJYalg5Cmd5YUdLbUhmVW9ibUVVVWVCUk1PM1pVeXp2TG5KNHdwUVR1WTFHVlRCa284bmpqUXdRTno5YUZDNVFmaVdpNUYKRWVxVmRvTjRsNExQOHBwejhTdWhVeXVWTnVhWUo3SG9FT1ZOWWFtZVhEb1lvb3hSYWI4OUJmeUg4T1RLZE9Gawo5NXdqQlpXRVZtc2JhcmxTeDYyNFJ2MFRkd0tCZ1FDMjdjUlZ5TFlGbmFZWHErY3VvdXdrbnVBYjlLTHZqUE50ClQ1Q21nbTBiUlRoa29pbE1zVGkzRXpWRFBIOUdIL1VQc0ZjSUJzRjNQTDdLYklQZHNVWVMrQk96ZjNBTkFxcmMKbVZXUEltbVlRbUxhYlFMOHZiZHZjZVQvRWVEa3VmSFZCOUdFUURTMEw4c3lWb1RseDZzMmJ2S3JiRDZpQmNhaAorbzJaOXdpa0Z3S0JnUURGMHg0bnl3VlM5QjFPSUtzdGRxWVVsbkpmUkRDWW45Zi9ubHlNTmV3UlVQZ3R6YU9FCmpGVGg4MzFJUWp3d081eTUxdERiZGZjRjBnRlp4Y0ozOWFBVXlzQXA0SVZwdEVFR2JadkJaMUVrVWZDOU1XdVUKd1duZkNNQThrZnV2YjkzRUNrTXBtaG5ieFpQZjVYQmZXWU02RWVDaDhGbWg0dGcydkg2YSszSnhlUUtCZ0NLNApXRmFMNVBpRjVwdUJsanlFMGR0VmlHWGw5Zk1QeHJoTnJML2Q2NFdNaXRxVzZNM1VxVlllUURMRnpjWnFsR0hvCjcydm5sRnJrWGJZZ0NKdFFaV04rVUliMlBqZEo5Vkl2akV6QmxGZEE2bkJZMW9OUUl2djFHeWpLcE92azJ5QzYKL2lwaTRWMzk0RXhxbllqYmNBVEI1QzlqT1RRWmNvMFYrRUJyNGVqN0FvR0FCQXI1eVpXaXBoYnBvOUxBZStPeApRMFlPcERkYTRWTTVBMHdWQmdQbzdFdDF4SGtBay90Z0RJM01zSjdyR3QxS0s0SHYyK0lveWhGSVJDbkQreTNOCjRoTlJtczRrL3BhWDNPTHV6Ump2SllvTk9WeHRmNytHTUhRd1Z1RWM5bDVURXFZNlh0WkpMbkxZR2grVmRYVjIKSXRJY01HejQ5Yjc2aldDd0kyNHY5c3M9Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K';
+// Ephemeral test certificate generated at runtime (never committed).
+const _tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pehub-egress-'));
+
+// Idempotent cleanup for the temporary certificate directory.
+// Safe to call multiple times (SIGINT/SIGTERM + normal exit may race).
+let _cleaned = false;
+function cleanupTmp(){
+  if(_cleaned){ return; }
+  _cleaned = true;
+  try{ fs.rmSync(_tmpDir,{recursive:true,force:true}); }catch{}
+}
+// Register cleanup protection immediately after temp directory creation.
+process.on('SIGINT',()=>{ cleanupTmp(); process.exit(130); });
+process.on('SIGTERM',()=>{ cleanupTmp(); process.exit(143); });
+
+// Perform certificate generation inside try/catch so initialization
+// failures clean up the temp directory and rethrow the original error.
+let CERT_B64, KEY_B64;
+try{
+  sh('docker run --rm -v ' + JSON.stringify(_tmpDir) + ':/out alpine:3.18 sh -c "apk add --no-cache openssl >/dev/null 2>&1; openssl req -x509 -newkey rsa:2048 -keyout /out/key.pem -out /out/cert.pem -days 1 -nodes -subj /CN=localhost >/dev/null 2>&1"');
+  CERT_B64 = fs.readFileSync(path.join(_tmpDir, 'cert.pem')).toString('base64');
+  KEY_B64 = fs.readFileSync(path.join(_tmpDir, 'key.pem')).toString('base64');
+} catch(e){
+  cleanupTmp();
+  throw e;
+}
 let passed = 0, failed = 0;
 const errors = [];
 function log(m){ process.stdout.write('['+new Date().toISOString()+'] '+m+'\n'); }
@@ -205,7 +229,7 @@ async function main(){
   if(failed>0){ log('Failures:'); for(const e of errors) log('  - '+e.name+': '+e.error); process.exit(1); }
   log('All scenarios passed!');
 }
-main().catch(e=>{ log('FATAL: '+e.message); process.exit(1); });
+main().then(()=>{ cleanupTmp(); }).catch(e=>{ cleanupTmp(); log('FATAL: '+e.message); process.exit(1); });
 
 
 
