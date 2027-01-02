@@ -212,8 +212,14 @@ const summaryMarker = 'PEHUB_K6_SUMMARY_' + summaryNonce + ':';
       // Connect proxy to default bridge for outbound access (proxy needs external reachability)
       try {
         const bridge = this.docker.getNetwork('bridge');
-        await bridge.connect({ Container: proxyContainer.id });
-        this.logger.log('Proxy connected to default bridge for outbound access', { executionId });
+        if (typeof bridge?.connect === 'function') {
+          await bridge.connect({ Container: proxyContainer.id });
+          this.logger.log('Proxy connected to default bridge for outbound access', { executionId });
+        } else {
+          this.logger.warn('Docker network connect API unavailable - proxy may lack outbound access', {
+            executionId,
+          });
+        }
       } catch (bridgeErr) {
         this.logger.warn('Could not connect proxy to default bridge - proxy may lack outbound access', {
           executionId,

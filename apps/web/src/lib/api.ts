@@ -131,3 +131,73 @@ export async function createExecution(body: {
 export async function getArtifactUrl(executionId: string, artifactType: string): Promise<string> {
   return `${API_BASE}/executions/${executionId}/artifacts/${artifactType}`;
 }
+
+export interface OrganizationQuota {
+  organizationId: string;
+  monthlyExecutionLimit: number | null;
+  storageLimitBytes: number | null;
+  storageUsedBytes: number;
+  retentionDays: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OrganizationUsage {
+  organizationId: string;
+  period: { start: string; end: string; timezone: string };
+  executions: {
+    used: number;
+    limit: number | null;
+    remaining: number | null;
+    percentage: number | null;
+  };
+  storage: {
+    usedBytes: number;
+    limitBytes: number | null;
+    remainingBytes: number | null;
+    percentage: number | null;
+  };
+  retention: {
+    retentionDays: number;
+    lastRun: {
+      id: string;
+      startedAt: string;
+      completedAt: string | null;
+      status: string;
+      deletedExecutions: number;
+      deletedReports: number;
+      deletedArtifacts: number;
+      freedBytes: number;
+      physicalDeletedArtifacts?: number;
+      physicalDeletedBytes?: number;
+      orphanArtifactsDeleted?: number;
+    } | null;
+  };
+  estimatedCost: {
+    currency: string;
+    executionCostUsd: number;
+    storageCostUsd: number;
+    totalCostUsd: number;
+    estimated: boolean;
+    assumptions: string[];
+  };
+}
+
+export async function getOrganizationQuota(organizationId: string): Promise<OrganizationQuota> {
+  return apiJson<OrganizationQuota>(`/organizations/${organizationId}/quota`);
+}
+
+export async function updateOrganizationQuota(
+  organizationId: string,
+  data: { monthlyExecutionLimit?: number | null; storageLimitBytes?: number | null; retentionDays?: number },
+): Promise<OrganizationQuota> {
+  return apiJson<OrganizationQuota>(`/organizations/${organizationId}/quota`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  });
+}
+
+export async function getOrganizationUsage(organizationId: string): Promise<OrganizationUsage> {
+  return apiJson<OrganizationUsage>(`/organizations/${organizationId}/usage`);
+}

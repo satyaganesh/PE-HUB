@@ -13,6 +13,8 @@ import { HarModule } from './har/har.module';
 import { ScriptsModule } from './scripts/scripts.module';
 import { ExecutionModule } from './execution/execution.module';
 import { QueueModule } from './execution/queue.module';
+import { QuotasModule } from './quotas/quotas.module';
+import { RetentionModule } from './retention/retention.module';
 import { TenantModule } from './tenant/tenant.module';
 
 @Module({
@@ -30,6 +32,8 @@ import { TenantModule } from './tenant/tenant.module';
     ScriptsModule,
     ExecutionModule,
     QueueModule,
+    QuotasModule,
+    RetentionModule,
     TenantModule,
   ],
 })

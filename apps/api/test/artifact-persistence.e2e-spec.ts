@@ -6,6 +6,8 @@ import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { StorageService } from '../src/storage/storage.service';
+import { QuotasService } from '../src/quotas/quotas.service';
+import { TenantAuthorizationService } from '../src/tenant/tenant-authorization.service';
 import { ExecutionService } from '../src/execution/execution.service';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -38,6 +40,7 @@ describe('Artifact persistence (e2e)', () => {
   });
 
   beforeEach(async () => {
+    await prisma.artifactReservation.deleteMany();
     await prisma.executionArtifact.deleteMany();
     await prisma.execution.deleteMany();
     // clean artifact dir
@@ -129,7 +132,10 @@ describe('Artifact persistence (e2e)', () => {
     // forcing writeFileSync to throw without modifying the global fs module.
     const badPrisma = new PrismaService();
     await badPrisma.$connect();
-    const badStorage = new StorageService(badPrisma);
+    const badStorage = new StorageService(
+      badPrisma,
+      new QuotasService(badPrisma, new TenantAuthorizationService(badPrisma)),
+    );
     (badStorage as any).artifactDir = '/proc/no-write-permission';
     const content = Buffer.from('{"metrics":{}}', 'utf8');
     await expect(badStorage.saveArtifact(content, 'application/json')).rejects.toThrow();
@@ -195,5 +201,118 @@ describe('Artifact persistence (e2e)', () => {
 
     const removed = await storage.reconcileOrphans();
     expect(fs.existsSync(path.join(artifactDir, storageKey))).toBe(true);
+  });
+
+  it('keeps a fresh reserved file without metadata and releases the reservation on confirm', async () => {
+    const { org } = await setupUserProject();
+    const content = Buffer.from('pending-artifact');
+    const result = await storage.saveArtifact(content, 'application/json', org.id);
+
+    const reservation = await prisma.artifactReservation.findUniqueOrThrow({ where: { storageKey: result.storageKey } });
+    expect(reservation.status).toBe('ACTIVE');
+    expect(Number(reservation.size)).toBe(content.length);
+    const quotaBefore = await prisma.organizationQuota.findUniqueOrThrow({ where: { organizationId: org.id } });
+    expect(Number(quotaBefore.storageUsedBytes)).toBe(content.length);
+
+    const stats = await storage.reconcileOrphansWithStats();
+    expect(stats.deleted).toBe(0);
+    expect(fs.existsSync(path.join(artifactDir, result.storageKey))).toBe(true);
+
+    await storage.confirmArtifact(result.storageKey);
+    expect(await prisma.artifactReservation.findUnique({ where: { storageKey: result.storageKey } })).toBeNull();
+    const quotaAfter = await prisma.organizationQuota.findUniqueOrThrow({ where: { organizationId: org.id } });
+    expect(Number(quotaAfter.storageUsedBytes)).toBe(content.length);
+    await storage.deleteArtifact(result.storageKey);
+  });
+
+  it('releases a stale reserved artifact and counts its freed bytes', async () => {
+    const { org } = await setupUserProject();
+    const content = Buffer.from('stale-reserved-artifact');
+    const result = await storage.saveArtifact(content, 'application/json', org.id);
+    await prisma.artifactReservation.update({
+      where: { storageKey: result.storageKey },
+      data: { createdAt: new Date(Date.now() - 10 * 60 * 1000) },
+    });
+
+    const stats = await storage.reconcileOrphansWithStats();
+    expect(stats.deleted).toBe(1);
+    expect(stats.freedBytes).toBe(BigInt(content.length));
+    expect(fs.existsSync(path.join(artifactDir, result.storageKey))).toBe(false);
+    const quota = await prisma.organizationQuota.findUniqueOrThrow({ where: { organizationId: org.id } });
+    expect(Number(quota.storageUsedBytes)).toBe(0);
+  });
+
+  it('releases an explicitly reserved artifact when the caller gives up', async () => {
+    const { org } = await setupUserProject();
+    const content = Buffer.from('abandoned-reservation');
+    const result = await storage.saveArtifact(content, 'application/json', org.id);
+
+    await storage.releaseArtifactReservation(result.storageKey);
+    expect(await prisma.artifactReservation.findUnique({ where: { storageKey: result.storageKey } })).toBeNull();
+    expect(fs.existsSync(path.join(artifactDir, result.storageKey))).toBe(true);
+    const quota = await prisma.organizationQuota.findUniqueOrThrow({ where: { organizationId: org.id } });
+    expect(Number(quota.storageUsedBytes)).toBe(0);
+    await storage.deleteArtifact(result.storageKey);
+  });
+
+  it('counts unreserved orphan files as deleted and freed', async () => {
+    const orphan = path.join(artifactDir, crypto.randomUUID());
+    fs.writeFileSync(orphan, Buffer.alloc(77, 9));
+    const stats = await storage.reconcileOrphansWithStats();
+    expect(stats.deleted).toBe(1);
+    expect(stats.freedBytes).toBe(BigInt(77));
+    expect(fs.existsSync(orphan)).toBe(false);
+  });
+
+  it('keeps a pending artifact alive through reconciliation and publishes it with metadata', async () => {
+    const { u, proj, script, org } = await setupUserProject();
+    const execution = await createExecution(u.id, proj.id, script.id);
+    const content = Buffer.from('pending-artifact-content');
+    const result = await storage.saveArtifact(content, 'application/json', org.id);
+
+    const reservation = await prisma.artifactReservation.findUniqueOrThrow({ where: { storageKey: result.storageKey } });
+    expect(reservation.state).toBe('PENDING');
+    expect(reservation.publishedAt).toBeNull();
+    expect(fs.existsSync(path.join(artifactDir, result.storageKey))).toBe(true);
+
+    const pendingStats = await storage.reconcileOrphansWithStats();
+    expect(pendingStats.deleted).toBe(0);
+    expect(fs.existsSync(path.join(artifactDir, result.storageKey))).toBe(true);
+
+    await prisma.executionArtifact.create({
+      data: {
+        executionId: execution.id,
+        artifactType: 'k6_summary',
+        storageReference: result.storageKey,
+        contentType: 'application/json',
+        size: content.length,
+        checksum: crypto.createHash('sha256').update(content).digest('hex'),
+      },
+    });
+
+    const publishStats = await storage.reconcileOrphansWithStats();
+    expect(publishStats.deleted).toBe(0);
+    expect(fs.existsSync(path.join(artifactDir, result.storageKey))).toBe(true);
+    const quota = await prisma.organizationQuota.findUniqueOrThrow({ where: { organizationId: org.id } });
+    expect(Number(quota.storageUsedBytes)).toBe(content.length);
+    await storage.deleteArtifact(result.storageKey);
+    await prisma.artifactReservation.deleteMany({ where: { storageKey: result.storageKey } });
+  });
+
+  it('eventually cleans an abandoned pending reservation and releases quota', async () => {
+    const { org } = await setupUserProject();
+    const content = Buffer.from('abandoned-pending-artifact');
+    const result = await storage.saveArtifact(content, 'application/json', org.id);
+    await prisma.artifactReservation.update({
+      where: { storageKey: result.storageKey },
+      data: { createdAt: new Date(Date.now() - 10 * 60 * 1000) },
+    });
+
+    const stats = await storage.reconcileOrphansWithStats();
+    expect(stats.deleted).toBe(1);
+    expect(stats.freedBytes).toBe(BigInt(content.length));
+    expect(fs.existsSync(path.join(artifactDir, result.storageKey))).toBe(false);
+    const quota = await prisma.organizationQuota.findUniqueOrThrow({ where: { organizationId: org.id } });
+    expect(Number(quota.storageUsedBytes)).toBe(0);
   });
 });

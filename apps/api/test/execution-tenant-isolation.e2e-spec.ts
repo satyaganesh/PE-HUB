@@ -68,7 +68,7 @@ describe('Execution tenant isolation (e2e)', () => {
         .send({ ...basePayload, projectId: projA.id, scriptId: scriptA.id });
       expect([200, 201]).toContain(res.status);
       expect(res.body.projectId).toBe(projA.id);
-      expect(res.body.status).toBe('CREATED');
+      expect(res.body.status).toBe('QUEUED');
       expect(res.body.scriptId).toBe(scriptA.id);
       expect(res.body.scriptVersion).toBe(1);
       expect(res.body.scriptContentHash).toBe(sha256('export default function(){}'));
@@ -171,7 +171,7 @@ describe('Execution tenant isolation (e2e)', () => {
         .set('Authorization', `Bearer ${tA}`)
         .send({ ...basePayload, projectId: projA.id, scriptId: scriptA.id, status: 'COMPLETED' });
       expect([200, 201]).toContain(res.status);
-      expect(res.body.status).toBe('CREATED');
+      expect(res.body.status).toBe('QUEUED');
     });
   });
 
@@ -378,7 +378,7 @@ describe('Execution tenant isolation (e2e)', () => {
         .set('Authorization', `Bearer ${tA}`);
       expect(res.status).toBe(200);
       expect(res.body.id).toBe(createRes.body.id);
-      expect(res.body.status).toBe('CREATED');
+      expect(res.body.status).toBe('QUEUED');
     });
 
     it('Cross-tenant execution retrieval is rejected', async () => {
@@ -469,12 +469,12 @@ describe('Execution tenant isolation (e2e)', () => {
       const res = await request(app.getHttpServer())
         .get('/executions')
         .set('Authorization', `Bearer ${tA}`)
-        .query({ status: ['CREATED'] });
+        .query({ status: ['QUEUED'] });
 
       expect(res.status).toBe(200);
       expect(res.body.data.length).toBe(3);
       for (const e of res.body.data) {
-        expect(e.status).toBe('CREATED');
+        expect(e.status).toBe('QUEUED');
       }
     });
 

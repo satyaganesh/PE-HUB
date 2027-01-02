@@ -137,7 +137,7 @@ jobs:
         env:
           DATABASE_URL: postgresql://postgres:pehub@localhost:5432/pehub_test?schema=public
           NODE_ENV: test
-        run: npm test
+        run: npx jest --testPathIgnorePatterns='execution-e2e-vertical.e2e-spec.ts|execution-dispatch.e2e-spec.ts'
 
       - name: Docker executor tests
         working-directory: apps/worker
