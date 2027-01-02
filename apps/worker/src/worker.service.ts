@@ -348,7 +348,7 @@ export class WorkerService {
         // when the required result artifact is unavailable).
         if (result.outcome === 'COMPLETED' && result.summary) {
           try {
-            await this.persistExecutionArtifact(execution.id, 'k6_summary', result.summary);
+            await this.persistExecutionArtifact(execution.id, execution.organizationId, 'k6_summary', result.summary);
           } catch (artifactErr) {
             this.logger.warn('Artifact persistence failed before terminal transition; marking FAILED', {
               workerId: this.config.workerId,
@@ -398,7 +398,7 @@ export class WorkerService {
         // (best-effort, non-blocking).
         if (result.outcome === 'FAILED' && result.summary) {
           try {
-            await this.persistExecutionArtifact(execution.id, 'k6_summary', result.summary);
+            await this.persistExecutionArtifact(execution.id, execution.organizationId, 'k6_summary', result.summary);
           } catch {
             this.logger.warn('Artifact persistence failed; execution outcome unchanged', {
               workerId: this.config.workerId,
@@ -551,29 +551,36 @@ export class WorkerService {
 
   private async persistExecutionArtifact(
     executionId: string,
+    organizationId: string,
     artifactType: string,
     content: unknown,
   ): Promise<void> {
     const summaryStr = typeof content === 'string' ? content : JSON.stringify(content);
     const buf = Buffer.from(summaryStr, 'utf8');
 
-    // Persist the content bytes FIRST. Only after the bytes are durably stored
-    // do we create the ExecutionArtifact metadata record. Never return a
-    // successful artifact record when its content was not persisted.
-    let storageKey: string;
+    // Persist the content bytes and a durable reservation FIRST. Only after the
+    // bytes are durably stored do we create the ExecutionArtifact metadata
+    // record. Never return a successful artifact record when its content was
+    // not persisted.
+    let storageKey: string | undefined;
     try {
-      const { storageKey: key, size, checksum } = await this.storage.saveArtifact(buf, 'application/json');
-      storageKey = key;
-      // Validate the persisted bytes round-trip correctly before committing metadata.
-      const verify = await this.storage.getArtifact(key);
-      if (verify.checksum !== checksum || verify.size !== buf.length) {
-        // Content corruption detected: remove the orphan and abort without metadata.
-        await this.storage.deleteArtifact(key).catch(() => {});
+      const result = await this.storage.saveArtifact(buf, 'application/json', organizationId);
+      storageKey = result.storageKey;
+      // Validate the persisted bytes round-trip correctly before committing
+      // metadata. If verification fails, remove the content and release the
+      // reservation exactly once.
+      const verify = await this.storage.getArtifact(storageKey);
+      if (verify.checksum !== result.checksum || verify.size !== buf.length) {
+        await this.storage.deleteArtifact(storageKey).catch(() => {});
+        await this.storage.releaseArtifactReservation(storageKey).catch(() => {});
         throw new Error('artifact_persistence_checksum_mismatch: persisted bytes failed round-trip verification');
       }
     } catch (err) {
-      // Storage-write failure: no metadata is created. Surface the error so the
-      // execution is marked FAILED rather than appearing to have an artifact.
+      if (storageKey) {
+        // saveArtifact committed a quota reservation; a later failure must
+        // release it so the reservation does not leak into quota usage.
+        await this.storage.releaseArtifactReservation(storageKey).catch(() => {});
+      }
       throw err;
     }
 
@@ -582,18 +589,34 @@ export class WorkerService {
         data: {
           executionId,
           artifactType,
-          storageReference: storageKey,
+          storageReference: storageKey!,
           contentType: 'application/json',
           size: buf.length,
           checksum: createHash('sha256').update(summaryStr).digest('hex'),
         },
       });
+
+      // Best-effort publish marker. The ExecutionArtifact row is authoritative:
+      // reconciliation never deletes a file whose metadata exists, so a failed
+      // marker update cannot turn a valid artifact into an orphan.
+      try {
+        await this.prisma.artifactReservation.updateMany({
+          where: { storageKey: storageKey!, state: 'PENDING' },
+          data: { state: 'PUBLISHED', status: 'PUBLISHED', publishedAt: new Date(), executionId, updatedAt: new Date() },
+        });
+      } catch (err) {
+        this.logger.warn('Artifact reservation publish update failed; metadata is authoritative', {
+          executionId,
+          storageKey: storageKey,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     } catch (err) {
       // Metadata-write failure after storage succeeded: remove the orphaned
-      // content so it cannot be retrieved without a metadata record, then
-      // propagate so the execution is marked FAILED (no successful artifact
-      // record without persisted content).
-      await this.storage.deleteArtifact(storageKey).catch(() => {});
+      // content and release the quota reservation so the execution is marked
+      // FAILED without persistent artifact usage.
+      await this.storage.deleteArtifact(storageKey!).catch(() => {});
+      await this.storage.releaseArtifactReservation(storageKey!).catch(() => {});
       throw err;
     }
   }

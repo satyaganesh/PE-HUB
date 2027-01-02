@@ -36,6 +36,9 @@ model Organization {
   updatedAt   DateTime @updatedAt
   memberships Membership[]
   projects    Project[]
+  quota           OrganizationQuota?
+  artifactReservations ArtifactReservation[]
+  retentionRuns   RetentionRun[]
 }
 
 model Membership {
@@ -283,6 +286,7 @@ model Execution {
   updatedAt         DateTime        @updatedAt
   events            ExecutionEvent[]
   artifacts         ExecutionArtifact[]
+  artifactReservations ArtifactReservation[]
 
   @@unique([organizationId, projectId, idempotencyKey])
   @@index([organizationId])
@@ -319,4 +323,79 @@ model ExecutionArtifact {
   createdAt      DateTime   @default(now())
 
   @@index([executionId])
+}
+
+model OrganizationQuota {
+  id                   String       @id @default(cuid())
+  organizationId       String       @unique
+  organization         Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  monthlyExecutionLimit Int?
+  storageLimitBytes     BigInt?
+  storageUsedBytes      BigInt       @default(0)
+  retentionDays         Int          @default(30)
+  createdAt            DateTime     @default(now())
+  updatedAt            DateTime     @updatedAt
+}
+
+model ArtifactReservation {
+  id             String   @id @default(cuid())
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  storageKey      String   @unique
+  size            BigInt
+  executionId     String?
+  execution       Execution? @relation(fields: [executionId], references: [id], onDelete: Cascade)
+  status          String   @default("ACTIVE")
+  state           ArtifactReservationState @default(PENDING)
+  publishedAt     DateTime?
+  metadataDeletedAt DateTime?
+  leaseUntil      DateTime?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@index([organizationId, state, createdAt])
+  @@index([organizationId, status, createdAt])
+}
+
+model RetentionRun {
+  id                    String   @id @default(cuid())
+  organizationId        String?
+  organization          Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  scope                 RetentionRunScope @default(ORGANIZATION)
+  status                RetentionRunStatus @default(RUNNING)
+  startedAt             DateTime @default(now())
+  completedAt           DateTime?
+  updatedAt             DateTime @updatedAt
+  deletedExecutions     Int      @default(0)
+  deletedReports        Int      @default(0)
+  deletedArtifacts      Int      @default(0)
+  freedBytes            BigInt   @default(0)
+  physicalDeletedArtifacts Int   @default(0)
+  physicalDeletedBytes  BigInt   @default(0)
+  orphanArtifactsDeleted Int     @default(0)
+  errors                Json?
+
+  @@index([organizationId, startedAt])
+  @@index([scope, status, startedAt])
+  @@index([status, startedAt])
+}
+
+enum ArtifactReservationState {
+  PENDING
+  PUBLISHED
+  RELEASED
+}
+
+enum RetentionRunScope {
+  ORGANIZATION
+  GLOBAL
+  UNATTRIBUTED
+}
+
+enum RetentionRunStatus {
+  RUNNING
+  COMPLETED
+  COMPLETED_WITH_ERRORS
+  FAILED
+  ABANDONED
 }

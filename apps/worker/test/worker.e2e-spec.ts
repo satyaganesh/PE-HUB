@@ -1,10 +1,14 @@
 import { Test } from '@nestjs/testing';
 import { ForbiddenException } from '@nestjs/common';
+import * as fs from 'fs';
+import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaService } from '../../api/src/prisma/prisma.service';
 import { StorageService } from '../../api/src/storage/storage.service';
+import { QuotasService } from '../../api/src/quotas/quotas.service';
+import { TenantAuthorizationService } from '../../api/src/tenant/tenant-authorization.service';
 import { QueueService } from '../../api/src/execution/queue.service';
 import { WorkerService } from '../src/worker.service';
 import { WorkerConfig, loadWorkerConfig } from '../src/worker.config';
@@ -107,7 +111,10 @@ describe('Execution worker (e2e)', () => {
     prismaSvc = new PrismaService();
     await prismaSvc.$connect();
     queueSvc = new QueueService(prismaSvc);
-    storageSvc = new StorageService(prismaSvc);
+    storageSvc = new StorageService(
+      prismaSvc,
+      new QuotasService(prismaSvc, new TenantAuthorizationService(prismaSvc)),
+    );
   });
 
   beforeEach(async () => {
@@ -1018,6 +1025,147 @@ describe('Execution worker (e2e)', () => {
       await worker.stop();
       await startPromise;
     }, 15000);
+
+    it('Day40: releases storage reservation when artifact metadata creation fails', async () => {
+      const { u, proj, script } = await setup();
+      const org = await prisma.organization.findUniqueOrThrow({ where: { id: proj.organizationId } });
+      await prismaSvc.organizationQuota.create({
+        data: { organizationId: org.id, monthlyExecutionLimit: null, storageLimitBytes: 100000, retentionDays: 30 },
+      });
+      const isolateDir = path.join(process.cwd(), 'test-artifacts-day40-meta-' + Date.now());
+      const previousStorageBase = process.env.STORAGE_BASE_DIR;
+      process.env.STORAGE_BASE_DIR = isolateDir;
+      const isolateStorage = new StorageService(
+        prismaSvc,
+        new QuotasService(prismaSvc, new TenantAuthorizationService(prismaSvc)),
+      );
+      if (previousStorageBase === undefined) delete process.env.STORAGE_BASE_DIR;
+      else process.env.STORAGE_BASE_DIR = previousStorageBase;
+      const mock = createMockExecutor();
+      mock.setMode('complete', 10);
+      mock.setSummary({ metrics: { http_reqs: { values: { count: 1 } } } });
+      const exec = await enqueueValidExecution(u, proj, script);
+      const createSpy = jest.spyOn(prismaSvc.executionArtifact, 'create').mockRejectedValue(new Error('metadata_failure'));
+      const { worker } = createWorker({ executor: mock as any, storage: isolateStorage, executionTimeoutMs: 60000 });
+      const startPromise = worker.start();
+      try {
+        await waitFor(() => mock.runCount === 1, 5000);
+        await waitFor(async () => {
+          const e = await prisma.execution.findUnique({ where: { id: exec.id } });
+          return e?.status === 'FAILED';
+        }, 10000);
+        const dbExec = await prisma.execution.findUnique({ where: { id: exec.id } });
+        expect(dbExec?.status).toBe('FAILED');
+        expect(dbExec?.failureCode).toBe('artifact_persistence_failed');
+        const quota = await prismaSvc.organizationQuota.findUniqueOrThrow({ where: { organizationId: org.id } });
+        expect(Number(quota.storageUsedBytes)).toBe(0);
+        expect(await prisma.executionArtifact.count({ where: { executionId: exec.id } })).toBe(0);
+        expect(fs.readdirSync(path.join(isolateDir, 'artifacts'))).toHaveLength(0);
+      } finally {
+        createSpy.mockRestore();
+        await worker.stop();
+        await startPromise;
+        fs.rmSync(isolateDir, { recursive: true, force: true });
+      }
+    }, 20000);
+
+    it('Day40: releases storage reservation when persisted artifact verification fails', async () => {
+      const { u, proj, script } = await setup();
+      const org = await prisma.organization.findUniqueOrThrow({ where: { id: proj.organizationId } });
+      await prismaSvc.organizationQuota.create({
+        data: { organizationId: org.id, monthlyExecutionLimit: null, storageLimitBytes: 100000, retentionDays: 30 },
+      });
+      const isolateDir = path.join(process.cwd(), 'test-artifacts-day40-mismatch-' + Date.now());
+      const previousStorageBase = process.env.STORAGE_BASE_DIR;
+      process.env.STORAGE_BASE_DIR = isolateDir;
+      const isolateStorage = new StorageService(
+        prismaSvc,
+        new QuotasService(prismaSvc, new TenantAuthorizationService(prismaSvc)),
+      );
+      if (previousStorageBase === undefined) delete process.env.STORAGE_BASE_DIR;
+      else process.env.STORAGE_BASE_DIR = previousStorageBase;
+      const mismatchStorage = {
+        saveArtifact: isolateStorage.saveArtifact.bind(isolateStorage),
+        getArtifact: async (storageKey: string) => {
+          const actual = await isolateStorage.getArtifact(storageKey);
+          return { ...actual, checksum: 'mismatch' };
+        },
+        deleteArtifact: isolateStorage.deleteArtifact.bind(isolateStorage),
+        releaseStorage: isolateStorage.releaseStorage.bind(isolateStorage),
+        releaseArtifactReservation: isolateStorage.releaseArtifactReservation.bind(isolateStorage),
+        confirmArtifact: isolateStorage.confirmArtifact.bind(isolateStorage),
+      };
+      const mock = createMockExecutor();
+      mock.setMode('complete', 10);
+      mock.setSummary({ metrics: { http_reqs: { values: { count: 1 } } } });
+      const exec = await enqueueValidExecution(u, proj, script);
+      const { worker } = createWorker({ executor: mock as any, storage: mismatchStorage, executionTimeoutMs: 60000 });
+      const startPromise = worker.start();
+      try {
+        await waitFor(() => mock.runCount === 1, 5000);
+        await waitFor(async () => {
+          const e = await prisma.execution.findUnique({ where: { id: exec.id } });
+          return e?.status === 'FAILED';
+        }, 10000);
+        const dbExec = await prisma.execution.findUnique({ where: { id: exec.id } });
+        expect(dbExec?.status).toBe('FAILED');
+        expect(dbExec?.failureCode).toBe('artifact_persistence_failed');
+        const quota = await prismaSvc.organizationQuota.findUniqueOrThrow({ where: { organizationId: org.id } });
+        expect(Number(quota.storageUsedBytes)).toBe(0);
+        expect(await prisma.executionArtifact.count({ where: { executionId: exec.id } })).toBe(0);
+        expect(fs.readdirSync(path.join(isolateDir, 'artifacts'))).toHaveLength(0);
+      } finally {
+        await worker.stop();
+        await startPromise;
+        fs.rmSync(isolateDir, { recursive: true, force: true });
+      }
+    }, 20000);
+
+    it('Day40: publishes reservation and keeps artifact through reconciliation', async () => {
+      const { u, proj, script } = await setup();
+      const org = await prisma.organization.findUniqueOrThrow({ where: { id: proj.organizationId } });
+      await prismaSvc.organizationQuota.create({
+        data: { organizationId: org.id, monthlyExecutionLimit: null, storageLimitBytes: 100000, retentionDays: 30 },
+      });
+      const isolateDir = path.join(process.cwd(), 'test-artifacts-day40-publish-' + Date.now());
+      const previousStorageBase = process.env.STORAGE_BASE_DIR;
+      process.env.STORAGE_BASE_DIR = isolateDir;
+      const isolateStorage = new StorageService(
+        prismaSvc,
+        new QuotasService(prismaSvc, new TenantAuthorizationService(prismaSvc)),
+      );
+      if (previousStorageBase === undefined) delete process.env.STORAGE_BASE_DIR;
+      else process.env.STORAGE_BASE_DIR = previousStorageBase;
+
+      const mock = createMockExecutor();
+      mock.setMode('complete', 10);
+      mock.setSummary({ metrics: { http_reqs: { values: { count: 1 } } } });
+      const exec = await enqueueValidExecution(u, proj, script);
+      const { worker } = createWorker({ executor: mock as any, storage: isolateStorage, executionTimeoutMs: 60000 });
+      const startPromise = worker.start();
+      try {
+        await waitFor(async () => {
+          const row: any = await prisma.execution.findUnique({ where: { id: exec.id } });
+          return row?.status === 'COMPLETED';
+        }, 10000);
+        const artifacts = await prisma.executionArtifact.findMany({ where: { executionId: exec.id } });
+        expect(artifacts).toHaveLength(1);
+        const reservation = await prismaSvc.artifactReservation.findUniqueOrThrow({ where: { storageKey: artifacts[0].storageReference } });
+        expect(reservation.state).toBe('PUBLISHED');
+        expect(reservation.publishedAt).not.toBeNull();
+        expect(Number(reservation.size)).toBe(artifacts[0].size);
+
+        const stats = await isolateStorage.reconcileOrphansWithStats();
+        expect(stats.deleted).toBe(0);
+        expect(fs.existsSync(path.join(isolateDir, 'artifacts', artifacts[0].storageReference))).toBe(true);
+        const quota = await prismaSvc.organizationQuota.findUniqueOrThrow({ where: { organizationId: org.id } });
+        expect(Number(quota.storageUsedBytes)).toBe(artifacts[0].size);
+      } finally {
+        await worker.stop();
+        await startPromise;
+        fs.rmSync(isolateDir, { recursive: true, force: true });
+      }
+    }, 20000);
 
     it('Day29: new owner can complete execution after stale worker loses ownership', async () => {
       const { u, proj, script } = await setup();
